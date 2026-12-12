@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.2.4 — 2026-12-12
+
+### Fixed
+
+- Keep workspace formatting and fixes inside the selected root and respect nested Bun settings.
+- Preserve unresolved diagnostics after workspace fixes and when opening files in manual lint mode.
+- Show Runtime Info at every log level.
+- Avoid repeated configuration lookups and redundant lint refreshes.
+
 ## 0.2.3 — 2026-11-09
 
 ### Fixed

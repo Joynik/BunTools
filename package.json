@@ -1,7 +1,7 @@
 {
     "name": "bun-tools",
     "displayName": "Bun Formatter & Linter",
-    "version": "0.2.3",
+    "version": "0.2.4",
     "description": "Native Bun formatting, lint diagnostics and safe fixes through the installed Bun executable.",
     "categories": [
         "Formatters",
