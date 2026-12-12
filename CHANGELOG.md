@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Raise the minimum supported VS Code version to 1.150.0.
+
 ## 0.2.4 — 2026-12-12
 
 ### Fixed

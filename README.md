@@ -1,7 +1,8 @@
 # Bun Formatter & Linter
 
-Native Bun formatting, lint diagnostics and safe fixes for VS Code. Requires Bun 1.4.4 or newer with
-the relevant CLI features. Bun is detected automatically; no extra engine is installed.
+Native Bun formatting, lint diagnostics and safe fixes for VS Code. Requires VS Code 1.150.0 or
+newer and Bun 1.4.4 or newer with the relevant CLI features. The extension detects Bun
+automatically.
 
 ## Setup
 

@@ -1,5 +1,7 @@
 # Build and verification
 
+Use Node.js 22.12.0 or newer for development tools and VS Code 1.150.0 or newer for host tests.
+
 ```sh
 bun install --frozen-lockfile
 bun run typecheck
