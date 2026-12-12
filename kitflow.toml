@@ -1,13 +1,13 @@
 schema = 1
 migrated_box_version = 1
-box_version = 11
+box_version = 16
 
 [selection]
 components = ["javascript", "typescript", "knip", "bun", "vscode-extension-bun", "vscode-extension-vsix", "rumdl", "vscode-extension", "vscode-extension-tests", "bun-tests", "env-example", "agents"]
 excluded = ["bunfig.toml"]
 
 [state]
-seeded_mise_keys = [["env", "JAVASCRIPT_BUILD_SCRIPT"], ["env", "PROJECT_JAVASCRIPT_DIRECTORY"], ["env", "_", "file"], ["settings", "task", "quiet"], ["settings", "task", "run_auto_install"], ["vars", "javascript_build_script"], ["vars", "javascript_directory"]]
+seeded_mise_keys = [["env", "JAVASCRIPT_BUILD_SCRIPT"], ["env", "PROJECT_JAVASCRIPT_DIRECTORY"], ["env", "_", "file"], ["settings", "task", "quiet"], ["settings", "task", "run_auto_install"], ["task_config", "shell"], ["vars", "javascript_build_script"], ["vars", "javascript_directory"]]
 excluded_paths = ["bunfig.toml"]
 
 [state.artifacts.readme]
@@ -98,7 +98,7 @@ once = false
 path = "TOOLS.md"
 kind = "file"
 key = ""
-sha256 = "dfe90a5ac98e0f9a7bbc0d07eef0a1f78d737bb93a725bc4098f8a0ab9a5b9bc"
+sha256 = "f8d4405667e0dda149ff3c4b36d764a0d963eef33d008b2cd62156407e164a04"
 once = false
 
 [state.artifacts."defaults.base"]
@@ -231,8 +231,14 @@ once = false
 path = "mise.toml"
 kind = "task"
 key = "env:local"
-sha256 = "bb3be6a1ff16beca762a86612a74a11adb3dd66e084c7b791cdc776c2b97a7e7"
+sha256 = "46509294b82e9762977c7d7a408703e144b4306e542e2de4404672fb54c0e070"
 once = false
 
+[state.artifacts."defaults.task-shell"]
+path = "mise.toml"
+kind = "defaults"
+key = ""
+sha256 = "82b747009d13fd4229b2efae15b398bec1a11f60e76951e7aeb8fb8a23cf4268"
+once = true
 [source]
 kind = "user-box"
