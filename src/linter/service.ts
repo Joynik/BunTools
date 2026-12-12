@@ -60,16 +60,6 @@ export class LintService implements vscode.CodeActionProvider {
                     event.waitUntil(this.fixedEdits(event.document));
                 }
             }),
-            vscode.workspace.onDidChangeConfiguration((event) => {
-                if (event.affectsConfiguration("bunTools")) {
-                    this.refresh();
-                }
-            }),
-            vscode.workspace.onDidSaveTextDocument((document) => {
-                if (this.isConfig(document.uri.fsPath)) {
-                    this.refresh(vscode.workspace.getWorkspaceFolder(document.uri));
-                }
-            }),
         );
         // Configuration is read by each Bun process. Watch known config names, not source trees.
         const watcher = vscode.workspace.createFileSystemWatcher(
@@ -84,11 +74,6 @@ export class LintService implements vscode.CodeActionProvider {
         for (const document of vscode.workspace.textDocuments) {
             this.schedule(document, "open");
         }
-    }
-    private isConfig(file: string) {
-        return /^(bunfig\.toml|\.editorconfig|\.prettierrc.*|\.prettierignore|\.eslintignore|\.oxfmtrc.*|\.oxlintrc.*|eslint\.config\..*|\.eslintrc.*|tsconfig.*\.json|package\.json|\.gitignore)$/.test(
-            path.basename(file),
-        );
     }
     private supported(document: vscode.TextDocument): boolean {
         return (
@@ -130,14 +115,23 @@ export class LintService implements vscode.CodeActionProvider {
     schedule(document: vscode.TextDocument, trigger: "open" | "change" | "save") {
         const key = document.uri.toString();
         this.scheduler.cancel(key);
+        const config = this.config(document);
+        const run = config.get<string>("lint.run", "onType");
+        if (
+            trigger === "open" &&
+            run === "manual" &&
+            !document.isDirty &&
+            this.supported(document) &&
+            config.get("lint.enable", true)
+        ) {
+            return;
+        }
         // Clear stale diagnostics immediately, including pending Quick Fix snapshots.
         this.diagnostics.delete(document.uri);
         this.snapshots.delete(key);
-        const config = this.config(document);
         if (!this.supported(document) || !config.get("lint.enable", true)) {
             return;
         }
-        const run = config.get<string>("lint.run", "onType");
         if (run === "manual" || (trigger === "change" && run !== "onType")) {
             return;
         }
@@ -399,6 +393,17 @@ export class LintService implements vscode.CodeActionProvider {
                 this.diagnostics.delete(uri);
             }
         });
+    }
+    recheckOpen(folder: vscode.WorkspaceFolder) {
+        for (const document of vscode.workspace.textDocuments) {
+            if (
+                !document.isDirty &&
+                vscode.workspace.getWorkspaceFolder(document.uri)?.uri.toString() ===
+                    folder.uri.toString()
+            ) {
+                this.schedule(document, "open");
+            }
+        }
     }
     configurationVersion(folder: vscode.WorkspaceFolder): number {
         return this.rootVersions.get(folder.uri.toString()) ?? this.globalVersion;

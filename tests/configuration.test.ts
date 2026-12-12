@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
 import { Discovery, type Runtime } from "../src/bun/discovery";
 import { Runner } from "../src/bun/runner";
 import { BunConfiguration } from "../src/configuration/bunfig";
+import { workspaceGroups, workspaceScope } from "../src/configuration/workspace";
 import { Formatter } from "../src/formatter/core";
 import { Linter } from "../src/linter/core";
 const runner = new Runner();
@@ -212,4 +213,59 @@ test("TOML parsing isolates ambient preload and removes private directories on s
     });
     const stderr = await new Response(child.stderr).text();
     expect({ code: await child.exited, stderr }).toEqual({ code: 0, stderr: "" });
+});
+
+test("workspace tools respect nested sections, repository ignores and separate roots", async () => {
+    const cwd = await project("nested-selection");
+    const child = await project("nested-selection/child");
+    const other = await project("nested-selection/other");
+    await writeFile(
+        path.join(cwd, "bunfig.toml"),
+        '[fmt]\nignorePatterns=["child/**"]\n[lint]\nignorePatterns=["child/**"]\n',
+    );
+    await writeFile(
+        path.join(child, "bunfig.toml"),
+        '[fmt]\nignorePatterns=["skip.ts"]\n[lint]\nignorePatterns=["skip.ts"]\n',
+    );
+    await writeFile(path.join(cwd, ".gitignore"), "child/ignored.ts\n");
+    for (const name of ["child/ok.ts", "child/skip.ts", "child/ignored.ts", "other/out.ts"]) {
+        await writeFile(path.join(cwd, name), "let a=1; console.log(a);");
+    }
+    const configuration = new BunConfiguration(runner, () => "");
+    const owns = (file: string) => path.dirname(file) !== other;
+    for (const tool of ["fmt", "lint"] as const) {
+        const batches = await workspaceGroups(
+            runner,
+            configuration,
+            runtime,
+            tool,
+            cwd,
+            (file) => file.endsWith(".ts"),
+            undefined,
+            owns,
+        );
+        expect(batches.flatMap((batch) => batch.files)).toEqual([path.join(child, "ok.ts")]);
+    }
+    const allowed = await workspaceScope(cwd, owns);
+    expect(await allowed(path.join(other, "out.ts"))).toBe(false);
+    expect(await allowed(path.join(root, "outside.ts"))).toBe(false);
+    if (process.platform !== "win32") {
+        const link = path.join(cwd, "alias.ts");
+        await symlink(path.join(other, "out.ts"), link);
+        expect(await allowed(link)).toBe(false);
+    }
+});
+
+test("directory lookups are shared only within one grouping operation", async () => {
+    const cwd = await project("group-cache");
+    let lookups = 0;
+    const configuration = new BunConfiguration(runner, () => {
+        lookups++;
+        return "";
+    });
+    const files = Array.from({ length: 61 }, (_, i) => path.join(cwd, i + ".ts"));
+    expect(await configuration.groups(runtime, "fmt", cwd, files)).toHaveLength(3);
+    expect(lookups).toBe(1);
+    await writeFile(path.join(cwd, "bunfig.toml"), "[fmt]\nsemi=false\n");
+    expect((await configuration.groups(runtime, "fmt", cwd, files))[0].config.source).toBe("local");
 });

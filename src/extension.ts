@@ -1,4 +1,4 @@
-import { readFile, realpath, stat } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import * as vscode from "vscode";
@@ -6,6 +6,7 @@ import * as vscode from "vscode";
 import { Discovery, type Runtime } from "./bun/discovery";
 import { Runner } from "./bun/runner";
 import { BunConfiguration } from "./configuration/bunfig";
+import { workspaceGroups, workspaceScope } from "./configuration/workspace";
 import { djangoHtml, Formatter, languages, supportedFile } from "./formatter/core";
 import { FormattingProvider } from "./formatter/provider";
 import { Linter } from "./linter/core";
@@ -181,6 +182,11 @@ export function activate(context: vscode.ExtensionContext) {
                     folder.uri.toString(),
         );
     }
+    function ownsFile(folder: vscode.WorkspaceFolder) {
+        return (file: string) =>
+            vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file))?.uri.toString() ===
+            folder.uri.toString();
+    }
     let workspaceBusy = false;
     async function workspaceFormat(check: boolean) {
         const folder = await chooseFolder();
@@ -228,61 +234,40 @@ export function activate(context: vscode.ExtensionContext) {
                     const signal = controller.signal;
                     let processed = 0;
                     try {
-                        const config = await configuration.resolve(
+                        const owns = ownsFile(folder);
+                        const allowed = await workspaceScope(cwd, owns);
+                        const batches = await workspaceGroups(
+                            runner,
+                            configuration,
                             runtime,
                             "fmt",
                             cwd,
-                            undefined,
+                            supportedFile,
                             signal,
+                            owns,
                         );
-                        const list = await runner.run(
-                            runtime.path,
-                            [...config.prefix, "fmt", "--no-script", "--list-files", "."],
-                            { cwd: config.cwd, signal, timeout: 120000 },
-                        );
-                        if (list.code !== 0) {
-                            throw new Error(
-                                "Bun could not enumerate workspace files. Check project formatter configuration.",
-                            );
-                        }
-                        const root = await realpath(cwd);
-                        const files: string[] = [];
-                        for (const name of list.stdout.split(/\r?\n/).filter(Boolean)) {
-                            signal.throwIfAborted();
-                            const file = path.resolve(cwd, name);
-                            if (!supportedFile(file)) {
-                                continue;
-                            }
-                            const canonical = await realpath(file);
-                            const relative = path.relative(root, canonical);
-                            if (
-                                relative.startsWith(`..${path.sep}`) ||
-                                relative === ".." ||
-                                path.isAbsolute(relative)
-                            ) {
-                                continue;
-                            }
-                            if (
-                                /\.html?$/i.test(file) &&
-                                djangoHtml(file, await readFile(file, "utf8"))
-                            ) {
-                                log(`Skipped HTML with template markers: ${file}`, "debug");
-                                continue;
-                            }
-                            if ((await stat(file)).isFile()) {
+                        let total = 0;
+                        for (const group of batches) {
+                            const files: string[] = [];
+                            for (const file of group.files) {
+                                signal.throwIfAborted();
+                                if (
+                                    /\.html?$/i.test(file) &&
+                                    djangoHtml(file, await readFile(file, "utf8"))
+                                ) {
+                                    log(`Skipped HTML with template markers: ${file}`, "debug");
+                                    continue;
+                                }
                                 files.push(file);
                             }
+                            group.files = files;
+                            total += files.length;
                         }
-                        const uniqueFiles = [...new Set(files)];
                         let different = false;
-                        const batches = await configuration.groups(
-                            runtime,
-                            "fmt",
-                            cwd,
-                            uniqueFiles,
-                            signal,
-                        );
                         for (const { config: batchConfig, files: batch } of batches) {
+                            if (!batch.length) {
+                                continue;
+                            }
                             signal.throwIfAborted();
                             if (!check && dirtyIn(folder)) {
                                 throw new Error(
@@ -290,6 +275,13 @@ export function activate(context: vscode.ExtensionContext) {
                                 );
                             }
                             await formatter.ensureNative(runtime, cwd, batch, signal, batchConfig);
+                            for (const file of batch) {
+                                if (!(await allowed(file))) {
+                                    throw new Error(
+                                        "Workspace file changed or left the selected folder.",
+                                    );
+                                }
+                            }
                             // The doctor may take time. Recheck dirty editors immediately before writing.
                             if (!check && dirtyIn(folder)) {
                                 throw new Error(
@@ -321,8 +313,8 @@ export function activate(context: vscode.ExtensionContext) {
                             }
                             processed += batch.length;
                             progress.report({
-                                message: `${processed}/${uniqueFiles.length} files`,
-                                increment: (batch.length / uniqueFiles.length) * 100,
+                                message: `${processed}/${total} files`,
+                                increment: (batch.length / total) * 100,
                             });
                         }
                         const summary = check
@@ -402,6 +394,7 @@ export function activate(context: vscode.ExtensionContext) {
                         const reports = await linter.run(runtime, folder.uri.fsPath, ["."], {
                             fix,
                             write: fix,
+                            owns: ownsFile(folder),
                             signal: controller.signal,
                             typeAware: vscode.workspace
                                 .getConfiguration("bunTools", folder.uri)
@@ -416,7 +409,7 @@ export function activate(context: vscode.ExtensionContext) {
                         lintService.clearWorkspace(folder);
                         lintService.publishWorkspace(reports, folder, versions);
                         if (fix) {
-                            lintService.refresh(folder);
+                            lintService.recheckOpen(folder);
                         }
                         const count = reports.reduce(
                             (sum, report) => sum + report.messages.length,
@@ -501,8 +494,8 @@ export function activate(context: vscode.ExtensionContext) {
                 lint: await configuration.resolve(runtime, "lint", cwd, sourceFile),
             },
         };
-        log(JSON.stringify(info, null, 2));
-        output.show();
+        output.appendLine(JSON.stringify(info, null, 2));
+        output.show(true);
         return info;
     });
     log("Ready. Select Bun Formatter & Linter using Format Document With…");

@@ -293,7 +293,12 @@ export async function run() {
         assert.equal(refreshService.diagnostics.get(closedFiles[1])?.length ?? 0, 0);
         assert.notEqual(refreshService.configurationVersion(folders[1]), otherVersion);
         check("global refresh invalidates both roots and rechecks open documents");
+        const beforeRestore = refreshService.configurationVersion(folders[0]);
         await writeFile(localConfig, originalConfig);
+        await until(
+            () => refreshService.configurationVersion(folders[0]) !== beforeRestore,
+            "restored config observed",
+        );
     } finally {
         refreshService.dispose();
         refreshRunner.dispose();
@@ -311,7 +316,20 @@ export async function run() {
     await vscode.commands.executeCommand("bunTools.checkFormatting");
     assert.equal(await readFile(workspaceFile, "utf8"), "export const workspace={a:1};");
     check("Check Formatting command is read-only");
-    await vscode.commands.executeCommand("bunTools.formatWorkspace");
+    // Formatting the fixture manifest triggers a configuration refresh. Let it finish before lint.
+    const manifestWatcher = vscode.workspace.createFileSystemWatcher("**/package.json");
+    let manifestChanged = false;
+    manifestWatcher.onDidChange((uri) => {
+        if (uri.fsPath === path.join(folders[0].uri.fsPath, "package.json")) {
+            manifestChanged = true;
+        }
+    });
+    try {
+        await vscode.commands.executeCommand("bunTools.formatWorkspace");
+        await until(() => manifestChanged, "formatted package.json observed");
+    } finally {
+        manifestWatcher.dispose();
+    }
     assert.equal(await readFile(workspaceFile, "utf8"), "export const workspace = { a: 1 }\n");
     assert.equal(await readFile(path.join(folders[0].uri.fsPath, "notes.md"), "utf8"), "#   Hello");
     assert.equal(await readFile(path.join(folders[0].uri.fsPath, "config.toml"), "utf8"), "x=1");
@@ -332,6 +350,26 @@ export async function run() {
     await vscode.commands.executeCommand("bunTools.fixWorkspace");
     assert.ok((await readFile(workspaceLintFile, "utf8")).startsWith("const workspaceCount"));
     check("Fix Workspace applies native safe fixes to saved files");
+    const workspaceUri = vscode.Uri.file(workspaceLintFile);
+    const hasConsole = () =>
+        vscode.languages
+            .getDiagnostics(workspaceUri)
+            .some((item) => item.source === "Bun" && item.code === "no-console");
+    assert.ok(hasConsole());
+    check("Fix Workspace preserves unresolved diagnostics for closed files");
+    const settings = vscode.workspace.getConfiguration("bunTools", workspaceUri);
+    await settings.update("lint.run", "manual", vscode.ConfigurationTarget.WorkspaceFolder);
+    await vscode.commands.executeCommand("bunTools.lintWorkspace");
+    assert.ok(hasConsole());
+    const manualDoc = await vscode.workspace.openTextDocument(workspaceUri);
+    assert.ok(hasConsole());
+    const change = new vscode.WorkspaceEdit();
+    change.insert(manualDoc.uri, new vscode.Position(0, 0), "// changed\n");
+    await vscode.workspace.applyEdit(change);
+    assert.ok(!hasConsole());
+    await manualDoc.save();
+    await settings.update("lint.run", "onType", vscode.ConfigurationTarget.WorkspaceFolder);
+    check("Manual lint keeps diagnostics on open and drops them on edit");
     const dirtyFile = path.join(folders[0].uri.fsPath, "dirty.ts");
     await writeFile(dirtyFile, "let dirty=1; console.log(dirty);");
     const dirtyDoc = await vscode.workspace.openTextDocument(dirtyFile);
@@ -345,6 +383,9 @@ export async function run() {
     check("Fix Workspace refuses dirty editors without overwriting user changes");
     await dirtyDoc.save();
     await vscode.window.showTextDocument(dirtyDoc);
+    await vscode.workspace
+        .getConfiguration("bunTools")
+        .update("output.logLevel", "error", vscode.ConfigurationTarget.Workspace);
     const configInfo = await vscode.commands.executeCommand<{
         configuration: {
             format: { source: string };
@@ -354,7 +395,21 @@ export async function run() {
     assert.equal(configInfo.configuration.format.source, "local");
     assert.equal(configInfo.configuration.lint.source, "global");
     check("Runtime Info reports independent local fmt and global lint sources");
+    await until(
+        () =>
+            vscode.workspace.textDocuments.some(
+                (document) =>
+                    document.uri.scheme === "output" &&
+                    document.getText().includes('"nativeLintAdvertised"'),
+            ),
+        "Runtime Info visible at error level",
+    );
+    check("Runtime Info bypasses the log level");
     await vscode.commands.executeCommand("workbench.action.openSettingsJson");
+    await until(
+        () => vscode.window.activeTextEditor?.document.uri.scheme === "vscode-userdata",
+        "user settings editor active",
+    );
     const settingsDoc = vscode.window.activeTextEditor!.document;
     console.log(
         `HOST SETTINGS: scheme=${settingsDoc.uri.scheme}, language=${settingsDoc.languageId}`,

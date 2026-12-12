@@ -4,6 +4,7 @@ import path from "node:path";
 import type { Runtime } from "../bun/discovery";
 import { Runner } from "../bun/runner";
 import { BunConfiguration, type ConfigSource } from "../configuration/bunfig";
+import { type OwnsFile, workspaceGroups, workspaceScope } from "../configuration/workspace";
 
 export interface Fix {
     range: [number, number];
@@ -142,6 +143,7 @@ export class Linter {
             typeAware?: boolean;
             signal?: AbortSignal;
             selection?: ConfigSource;
+            owns?: OwnsFile;
         } = {},
     ): Promise<LintFile[]> {
         if (!runtime.lint) {
@@ -149,6 +151,30 @@ export class Linter {
         }
         if (options.fix && !runtime.fixes) {
             throw new Error("This Bun does not support verified dry-run fixes.");
+        }
+        if (options.input === undefined && !options.selection) {
+            const groups = files.includes(".")
+                ? await workspaceGroups(
+                      this.runner,
+                      this.configuration,
+                      runtime,
+                      "lint",
+                      cwd,
+                      lintFile,
+                      options.signal,
+                      options.owns,
+                  )
+                : await this.configuration.groups(runtime, "lint", cwd, files, options.signal);
+            const reports: LintFile[] = [];
+            for (const group of groups) {
+                reports.push(
+                    ...(await this.run(runtime, cwd, group.files, {
+                        ...options,
+                        selection: group.config,
+                    })),
+                );
+            }
+            return reports;
         }
         const config =
             options.selection ??
@@ -159,39 +185,6 @@ export class Linter {
                 files.length === 1 && files[0] !== "." ? files[0] : undefined,
                 options.signal,
             ));
-        if (options.input === undefined && !options.selection) {
-            let paths = files;
-            if (files.some((file) => file === ".")) {
-                const list = await this.runner.run(
-                    runtime.path,
-                    [...config.prefix, "lint", "--no-script", "--list-files", ...files],
-                    { cwd: config.cwd, signal: options.signal, timeout: 120000 },
-                );
-                if (list.code !== 0) {
-                    throw new Error("Bun could not enumerate lint files.");
-                }
-                paths = list.stdout
-                    .split(/\r?\n/)
-                    .filter(Boolean)
-                    .map((file) => path.resolve(config.cwd, file));
-            }
-            const reports: LintFile[] = [];
-            for (const group of await this.configuration.groups(
-                runtime,
-                "lint",
-                cwd,
-                paths,
-                options.signal,
-            )) {
-                reports.push(
-                    ...(await this.run(runtime, cwd, group.files, {
-                        ...options,
-                        selection: group.config,
-                    })),
-                );
-            }
-            return reports;
-        }
         await this.ensureNative(runtime, cwd, files, options.signal, config);
         const args = [...config.prefix, "lint", "--no-script", "--format=json"];
         if (options.input !== undefined) {
@@ -213,6 +206,14 @@ export class Linter {
                 throw new Error("This Bun does not support type-aware lint.");
             }
             args.push("--type-aware");
+        }
+        if (options.write) {
+            const allowed = await workspaceScope(cwd, options.owns);
+            for (const file of files) {
+                if (!(await allowed(file))) {
+                    throw new Error("Workspace file changed or left the selected folder.");
+                }
+            }
         }
         const result = await this.runner.run(runtime.path, args, {
             cwd: config.cwd,

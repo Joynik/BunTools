@@ -77,9 +77,15 @@ export class BunConfiguration {
     }
     async groups(runtime: Runtime, tool: Tool, cwd: string, files: string[], signal?: AbortSignal) {
         const groups = new Map<string, { config: ConfigSource; files: string[] }>();
+        const directories = new Map<string, ConfigSource>();
         for (const file of files) {
             signal?.throwIfAborted();
-            const config = await this.resolve(runtime, tool, cwd, file, signal);
+            const directory = path.dirname(file);
+            let config = directories.get(directory);
+            if (!config) {
+                config = await this.resolve(runtime, tool, cwd, file, signal);
+                directories.set(directory, config);
+            }
             const key = JSON.stringify([config.cwd, config.prefix]);
             let group = groups.get(key);
             if (!group) {
