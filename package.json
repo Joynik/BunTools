@@ -42,7 +42,7 @@
         "@vscode/test-cli": "0.0.16",
         "@vscode/test-electron": "^3.1.0",
         "@vscode/vsce": "^4.1.1",
-        "knip": "^6.55.0",
+        "knip": "^6.56.0",
         "typescript": "^7.0.2"
     },
     "contributes": {
