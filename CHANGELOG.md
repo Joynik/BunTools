@@ -2,18 +2,25 @@
 
 ## Unreleased
 
+## 0.3.0 — 2026-12-21
+
 ### Changed
 
 - Raise the minimum supported VS Code version to 1.150.0.
 
-## 0.2.4 — 2026-12-12
-
 ### Fixed
 
+- Respect lint exclusions when opening a workspace through a directory alias.
+- Skip ignored files without reporting invalid diagnostics or applying editor fixes.
+- Preserve newer editor diagnostics when a workspace lint or fix finishes.
 - Keep workspace formatting and fixes inside the selected root and respect nested Bun settings.
 - Preserve unresolved diagnostics after workspace fixes and when opening files in manual lint mode.
 - Show Runtime Info at every log level.
 - Avoid repeated configuration lookups and redundant lint refreshes.
+
+### Security
+
+- Limit VSIX contents to the extension bundle, icon and public metadata to exclude local files.
 
 ## 0.2.3 — 2026-11-09
 
