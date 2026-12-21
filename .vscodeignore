@@ -82,15 +82,13 @@ tests/
 # Rules here are preserved during KitFlow updates.
 # Rules in the kitflow block are replaced automatically during updates.
 
-# Development inputs and tooling
-src/**
-scripts/**
-BUILD.md
-docs/**
-
-# Icon sources and debug output
-assets/*.svg
-dist/host-test.cjs
-**/*.map
+# Deny new files by default. Only ship the extension and its public metadata.
+**
+!package.json
+!README.md
+!CHANGELOG.md
+!LICENSE
+!assets/icon.png
+!dist/extension.js
 
 # </user>

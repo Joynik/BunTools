@@ -45,3 +45,41 @@ test("release preview leaves files unchanged and packaging failure rolls version
         await rm(cwd, { recursive: true, force: true });
     }
 });
+
+test("VSIX only includes distribution files even with new local files", async () => {
+    const cwd = await mkdtemp(path.join(os.tmpdir(), "bun-vsix-"));
+    try {
+        const expected = [
+            "CHANGELOG.md",
+            "LICENSE",
+            "README.md",
+            "assets/icon.png",
+            "dist/extension.js",
+            "package.json",
+        ];
+        for (const file of [
+            ...expected,
+            ".vscodeignore",
+            ".codegraph/cache/session-key",
+            "new.txt",
+            "assets/other.png",
+            "dist/extra.js",
+        ]) {
+            const target = path.join(cwd, file);
+            await Bun.write(
+                target,
+                [".vscodeignore", "package.json"].includes(file) ? Bun.file(file) : "fixture",
+            );
+        }
+        const result = Bun.spawnSync(
+            ["node", path.resolve("node_modules/@vscode/vsce/vsce"), "ls", "--no-dependencies"],
+            { cwd, timeout: 10000 },
+        );
+        expect(result.exitCode, result.stderr.toString()).toBe(0);
+        const files = result.stdout.toString().trim().split(/\r?\n/);
+        expect(files).toHaveLength(expected.length);
+        expect(new Set(files)).toEqual(new Set(expected));
+    } finally {
+        await rm(cwd, { recursive: true, force: true });
+    }
+}, 15000);
