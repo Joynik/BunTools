@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -152,4 +152,35 @@ test("debounce coalesces requests and aborts obsolete in-flight work", async () 
     scheduler.cancel("a");
     expect(aborted).toBe(true);
     scheduler.dispose();
+});
+
+test("ignored stdin files produce no diagnostics or edits", async () => {
+    const root = await realpath(await mkdtemp(path.join(cwd, "ignore-")));
+    await writeFile(path.join(root, "bunfig.toml"), '[lint]\nignorePatterns=["skip.ts"]\n');
+    for (const fix of [false, true]) {
+        expect(
+            await linter.run(runtime, root, [path.join(root, "skip.ts")], {
+                input: "let x=1; console.log(x);",
+                fix,
+            }),
+        ).toEqual([]);
+    }
+});
+
+test("stdin fixes respect ignores through a directory alias and keep virtual paths", async () => {
+    const root = await realpath(await mkdtemp(path.join(cwd, "alias-")));
+    const project = path.join(root, "project");
+    const alias = path.join(root, "link");
+    await mkdir(project);
+    await symlink(project, alias, "junction");
+    await writeFile(
+        path.join(project, "bunfig.toml"),
+        '[lint]\nignorePatterns=["skip.ts"]\n[lint.rules]\n"prefer-const"="error"\n',
+    );
+    const options = { input: "let x=1; console.log(x);", fix: true };
+    expect(await linter.run(runtime, alias, [path.join(alias, "skip.ts")], options)).toEqual([]);
+    const virtual = path.join(alias, "untitled.ts");
+    const [result] = await linter.run(runtime, alias, [virtual], options);
+    expect(result.filePath).toBe(virtual);
+    expect(result.output).toStartWith("const x");
 });

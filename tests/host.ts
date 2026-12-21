@@ -253,6 +253,23 @@ export async function run() {
         (message) => refreshMessages.push(message),
     );
     try {
+        const laterFile = path.join(folders[0].uri.fsPath, "opened-later.ts");
+        await writeFile(laterFile, "debugger;");
+        const laterDoc = await vscode.workspace.openTextDocument(laterFile);
+        const hasDebugger = () =>
+            !!refreshService.diagnostics
+                .get(laterDoc.uri)
+                ?.some((item) => item.code === "no-debugger");
+        await until(hasDebugger, "diagnostics for document opened during workspace lint");
+        for (const versions of [
+            new Map<string, number>(),
+            new Map([[laterDoc.uri.toString(), laterDoc.version - 1]]),
+        ]) {
+            refreshService.clearWorkspace(folders[0], versions);
+            refreshService.publishWorkspace([], folders[0], versions);
+            assert.ok(hasDebugger(), "older workspace lint must preserve editor diagnostics");
+        }
+        check("Workspace lint preserves newer diagnostics for opened and saved documents");
         const closedFiles = folders.map((folder) =>
             vscode.Uri.file(path.join(folder.uri.fsPath, "closed-lint.ts")),
         );

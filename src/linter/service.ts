@@ -382,22 +382,27 @@ export class LintService implements vscode.CodeActionProvider {
             }
         }
     }
-    clearWorkspace(folder: vscode.WorkspaceFolder) {
+    clearWorkspace(folder: vscode.WorkspaceFolder, versions: ReadonlyMap<string, number>) {
+        const open = new Map(
+            vscode.workspace.textDocuments.map((document) => [document.uri.toString(), document]),
+        );
         this.diagnostics.forEach((uri) => {
+            const key = uri.toString();
+            const document = open.get(key);
             if (
-                !vscode.workspace.textDocuments.some(
-                    (entry) => entry.uri.toString() === uri.toString() && entry.isDirty,
-                ) &&
+                (!document || (!document.isDirty && document.version === versions.get(key))) &&
                 vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() === folder.uri.toString()
             ) {
                 this.diagnostics.delete(uri);
+                this.snapshots.delete(key);
             }
         });
     }
-    recheckOpen(folder: vscode.WorkspaceFolder) {
+    recheckOpen(folder: vscode.WorkspaceFolder, versions: ReadonlyMap<string, number>) {
         for (const document of vscode.workspace.textDocuments) {
             if (
                 !document.isDirty &&
+                document.version === versions.get(document.uri.toString()) &&
                 vscode.workspace.getWorkspaceFolder(document.uri)?.uri.toString() ===
                     folder.uri.toString()
             ) {

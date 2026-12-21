@@ -33,6 +33,7 @@ export function parseReport(text: string): LintFile[] {
     if (!Array.isArray(report)) {
         throw new Error("Unknown Bun lint JSON response.");
     }
+    const files: LintFile[] = [];
     for (const file of report) {
         if (
             !file ||
@@ -41,6 +42,20 @@ export function parseReport(text: string): LintFile[] {
             (file.output !== undefined && typeof file.output !== "string")
         ) {
             throw new Error("Invalid Bun lint file response.");
+        }
+        // Bun reports an ignored stdin file as a single warning without source coordinates.
+        const warning = file.messages[0];
+        if (
+            file.messages.length === 1 &&
+            warning?.ruleId === null &&
+            warning.severity === 1 &&
+            warning.line === undefined &&
+            warning.column === undefined &&
+            typeof warning.message === "string" &&
+            warning.message.startsWith("File ignored ") &&
+            file.output === undefined
+        ) {
+            continue;
         }
         for (const message of file.messages) {
             if (
@@ -86,8 +101,9 @@ export function parseReport(text: string): LintFile[] {
                 throw new Error("Invalid Bun lint fix.");
             }
         }
+        files.push(file);
     }
-    return report;
+    return files;
 }
 
 export class Linter {
@@ -185,15 +201,21 @@ export class Linter {
                 files.length === 1 && files[0] !== "." ? files[0] : undefined,
                 options.signal,
             ));
-        await this.ensureNative(runtime, cwd, files, options.signal, config);
-        const args = [...config.prefix, "lint", "--no-script", "--format=json"];
+        const canonicalRoot = await realpath(cwd);
+        let targets = files;
         if (options.input !== undefined) {
             if (files.length !== 1) {
                 throw new Error("Stdin lint requires one source path.");
             }
-            args.push("--stdin", "--stdin-filename", files[0]);
+            // Resolve the workspace alias, not the document. Untitled files may not exist yet.
+            targets = [path.resolve(canonicalRoot, path.relative(cwd, files[0]))];
+        }
+        await this.ensureNative(runtime, cwd, targets, options.signal, config);
+        const args = [...config.prefix, "lint", "--no-script", "--format=json"];
+        if (options.input !== undefined) {
+            args.push("--stdin", "--stdin-filename", targets[0]);
         } else {
-            args.push(...files);
+            args.push(...targets);
         }
         if (options.write && options.input !== undefined) {
             throw new Error("Disk fixes cannot use unsaved stdin.");
@@ -225,7 +247,6 @@ export class Linter {
             throw new Error(`Bun lint failed (${result.code}). Check project configuration.`);
         }
         const reports = parseReport(result.stdout);
-        const canonicalRoot = await realpath(cwd);
         // Bun canonicalizes /var to /private/var on macOS; VS Code keeps workspace spelling.
         for (const report of reports) {
             const relative = path.relative(canonicalRoot, path.resolve(cwd, report.filePath));

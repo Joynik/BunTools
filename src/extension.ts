@@ -406,10 +406,10 @@ export function activate(context: vscode.ExtensionContext) {
                             );
                             return;
                         }
-                        lintService.clearWorkspace(folder);
+                        lintService.clearWorkspace(folder, versions);
                         lintService.publishWorkspace(reports, folder, versions);
                         if (fix) {
-                            lintService.recheckOpen(folder);
+                            lintService.recheckOpen(folder, versions);
                         }
                         const count = reports.reduce(
                             (sum, report) => sum + report.messages.length,
