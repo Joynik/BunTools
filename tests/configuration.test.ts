@@ -269,3 +269,124 @@ test("directory lookups are shared only within one grouping operation", async ()
     await writeFile(path.join(cwd, "bunfig.toml"), "[fmt]\nsemi=false\n");
     expect((await configuration.groups(runtime, "fmt", cwd, files))[0].config.source).toBe("local");
 });
+
+test("concurrent readers share one cold TOML parse", async () => {
+    const cwd = await project("concurrent");
+    await writeFile(path.join(cwd, "bunfig.toml"), "[fmt]\n[lint]\n");
+    const local = new Runner();
+    const run = local.run.bind(local);
+    let parses = 0;
+    local.run = (exe, args, options) => {
+        if (args.includes("-e")) {
+            parses++;
+        }
+        return run(exe, args, options);
+    };
+    const config = new BunConfiguration(local, () => "");
+    try {
+        const sources = await Promise.all(
+            Array.from({ length: 32 }, (_, i) =>
+                config.resolve(runtime, i % 2 ? "fmt" : "lint", cwd),
+            ),
+        );
+        expect(sources.every((s) => s.source === "local")).toBe(true);
+        expect(parses).toBe(1);
+    } finally {
+        local.dispose();
+    }
+});
+
+test("editor commands respect repository ignores even under a nested config", async () => {
+    const cwd = await project("editor-ignores");
+    const dir = await project("editor-ignores/sub/[id]");
+    const file = path.join(dir, "generated.ts");
+    const input = "let x=1;console.log(x);";
+    await writeFile(file, input);
+    await writeFile(
+        path.join(dir, "bunfig.toml"),
+        '[fmt]\nsemi=false\n[lint.rules]\n"prefer-const"="error"\n',
+    );
+    const ignore = path.join(cwd, ".gitignore");
+    await writeFile(ignore, "sub/**/generated.ts\n");
+    const config = new BunConfiguration(runner, () => "");
+    const formatter = new Formatter(runner, config);
+    const lint = new Linter(runner, config);
+    expect(await lint.run(runtime, cwd, [file], { input, fix: true })).toEqual([]);
+    expect(await formatter.format(runtime, cwd, file, input)).toBe(input);
+    await writeFile(ignore, "# included\n");
+    expect((await lint.run(runtime, cwd, [file], { input, fix: true }))[0].output).toStartWith(
+        "const",
+    );
+    expect(await formatter.format(runtime, cwd, file, input)).toContain("let x = 1");
+});
+
+test("a changed configuration stops subsequent disk fixes before the next batch", async () => {
+    const cwd = await project("switch-rules");
+    const file = path.join(cwd, "bunfig.toml");
+    await writeFile(file, '[lint.rules]\n"prefer-const"="error"\n');
+    for (let i = 0; i < 31; i++) {
+        await writeFile(path.join(cwd, i + ".ts"), "let x=1;console.log(x);");
+    }
+    const local = new Runner();
+    const run = local.run.bind(local);
+    let writes = 0;
+    local.run = async (exe, args, options) => {
+        const result = await run(exe, args, options);
+        if (args.includes("--fix") && ++writes === 1) {
+            await writeFile(file, '[lint.rules]\n"prefer-const"="off"\n');
+        }
+        return result;
+    };
+    try {
+        await expect(
+            new Linter(local).run(runtime, cwd, ["."], { fix: true, write: true }),
+        ).rejects.toThrow(/configuration changed/i);
+        expect(writes).toBe(1);
+    } finally {
+        local.dispose();
+    }
+});
+
+test("editor native inspections are reused until the project configuration changes", async () => {
+    const cwd = await project("doctor");
+    const file = path.join(cwd, "editor.ts");
+    const input = "let x=1;console.log(x);";
+    await writeFile(file, input);
+    const local = new Runner();
+    const run = local.run.bind(local);
+    let inspections = 0;
+    local.run = (exe, args, options) => {
+        if (args.includes("--doctor")) {
+            inspections++;
+        }
+        return run(exe, args, options);
+    };
+    const config = new BunConfiguration(local, () => "");
+    const formatter = new Formatter(local, config);
+    const lint = new Linter(local, config);
+    try {
+        for (let i = 0; i < 2; i++) {
+            await formatter.format(runtime, cwd, file, input);
+            await lint.run(runtime, cwd, [file], { input });
+        }
+        expect(inspections).toBe(2);
+        await writeFile(path.join(cwd, "bunfig.toml"), "[fmt]\nsemi=false\n[lint]\n");
+        await formatter.format(runtime, cwd, file, input);
+        await lint.run(runtime, cwd, [file], { input });
+        expect(inspections).toBe(4);
+    } finally {
+        local.dispose();
+    }
+});
+
+test("stdin lint respects ignored ancestor directories", async () => {
+    const cwd = await project("excluded-tree");
+    const dir = await project("excluded-tree/packages/lib/dist");
+    const file = path.join(dir, "output.ts");
+    const input = "let value=1; console.log(value);";
+    await writeFile(file, input);
+    await writeFile(path.join(cwd, ".gitignore"), "dist/\n");
+    const lint = new Linter(runner, new BunConfiguration(runner, () => ""));
+    expect(await lint.run(runtime, cwd, ["."])).toEqual([]);
+    expect(await lint.run(runtime, cwd, [file], { input, fix: true })).toEqual([]);
+});

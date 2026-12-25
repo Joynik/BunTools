@@ -1,14 +1,20 @@
 import path from "node:path";
 
 import type { Runtime } from "../bun/discovery";
+import { isRecord } from "../bun/json";
 import { Runner } from "../bun/runner";
-import { BunConfiguration, type ConfigSource } from "../configuration/bunfig";
+import { BunConfiguration, type ConfigSource, type Executable } from "../configuration/bunfig";
+import { EditorInspection, nativeOnly } from "../configuration/inspection";
 
-export const languages: Record<string, string> = {
+const scripts = {
     javascript: ".js",
     javascriptreact: ".jsx",
     typescript: ".ts",
     typescriptreact: ".tsx",
+};
+export const scriptLanguages = Object.keys(scripts);
+export const languages: Record<string, string> = {
+    ...scripts,
     html: ".html",
     css: ".css",
     scss: ".scss",
@@ -32,8 +38,8 @@ const extensions = new Set([
 export function supportedFile(file: string): boolean {
     return extensions.has(path.extname(file).toLowerCase());
 }
-export function djangoHtml(file: string, text: string): boolean {
-    return /\.html?$/i.test(file) && /{%|{{/.test(text);
+export function djangoHtml(file: string, text: string, language?: string): boolean {
+    return (language === "html" || /\.html?$/i.test(file)) && /{%|{{/.test(text);
 }
 
 export interface OffsetEdit {
@@ -72,18 +78,21 @@ export function minimalEdit(before: string, after: string): OffsetEdit | undefin
 }
 
 export class Formatter {
+    readonly inspection: EditorInspection;
     constructor(
         private readonly runner: Runner,
         readonly configuration = new BunConfiguration(runner),
-    ) {}
+    ) {
+        this.inspection = new EditorInspection(runner, "fmt");
+    }
 
     async ensureNative(
-        runtime: Runtime,
+        runtime: Executable,
         cwd: string,
         files: string[],
         signal?: AbortSignal,
         selection?: ConfigSource,
-    ): Promise<void> {
+    ) {
         const config =
             selection ??
             (await this.configuration.resolve(
@@ -103,10 +112,11 @@ export class Formatter {
                 cliError(result.stderr, "Bun formatter configuration inspection failed."),
             );
         }
-        const report = JSON.parse(result.stdout);
+        const report: unknown = JSON.parse(result.stdout);
         if (
-            !report?.files ||
-            !report.plugins ||
+            !isRecord(report) ||
+            !isRecord(report.files) ||
+            !isRecord(report.plugins) ||
             !report.files.by_prettier ||
             typeof report.files.by_prettier !== "object" ||
             Array.isArray(report.files.by_prettier) ||
@@ -124,6 +134,13 @@ export class Formatter {
                 "This configuration delegates formatting to external plugins. Bun Tools requires native Bun formatting.",
             );
         }
+        return (
+            nativeOnly(report) &&
+            Array.isArray(report.plugins.not_installed) &&
+            !report.plugins.not_installed.length &&
+            Array.isArray(report.plugins.not_supported) &&
+            !report.plugins.not_supported.length
+        );
     }
 
     async format(
@@ -141,7 +158,18 @@ export class Formatter {
             );
         }
         const config = await this.configuration.resolve(runtime, "fmt", cwd, file, signal);
-        await this.ensureNative(runtime, cwd, [file], signal, config);
+        if (
+            !(await this.inspection.check(
+                runtime,
+                cwd,
+                file,
+                config,
+                () => this.ensureNative(runtime, cwd, [file], signal, config),
+                signal,
+            ))
+        ) {
+            return input;
+        }
         const args = [...config.prefix, "fmt", "--no-script", "--stdin-filepath", file];
         if (parser) {
             args.push(`--parser=${parser}`);

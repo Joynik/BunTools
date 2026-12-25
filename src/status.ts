@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 
 import type { Discovery } from "./bun/discovery";
+import { scriptLanguages } from "./formatter/core";
 
 /** Contributes to VS Code's built-in {} language status menu. */
 export class BunLanguageStatus {
@@ -67,7 +68,9 @@ export class BunLanguageStatus {
                         : "Formatter available"
                     : "Formatting disabled";
             const lint =
-                runtime.lint && config.get("lint.enable", true)
+                scriptLanguages.includes(document.languageId) &&
+                runtime.lint &&
+                config.get("lint.enable", true)
                     ? `Lint: ${config.get<string>("lint.run", "onType")}`
                     : "Lint unavailable or disabled";
             this.item.detail = `${formatting} · Bun ${runtime.version} · ${lint}`;

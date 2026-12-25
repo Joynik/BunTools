@@ -46,6 +46,36 @@ test("release preview leaves files unchanged and packaging failure rolls version
     }
 });
 
+test("a patch release changes only the version in the formatted manifest", async () => {
+    const cwd = await mkdtemp(path.join(os.tmpdir(), "bun-release-format-"));
+    try {
+        const manifest =
+            JSON.stringify(
+                {
+                    name: "fixture",
+                    version: "1.2.3",
+                    scripts: {
+                        typecheck: "bun --version",
+                        test: "bun --version",
+                        package: "bun --version",
+                    },
+                },
+                null,
+                4,
+            ) + "\n";
+        const file = path.join(cwd, "package.json");
+        await writeFile(file, manifest);
+        await writeFile(path.join(cwd, "CHANGELOG.md"), "## Unreleased\n\n- Test release.\n");
+        const result = Bun.spawnSync([process.execPath, path.resolve("scripts/release.ts")], {
+            cwd,
+        });
+        expect(result.exitCode, result.stderr.toString()).toBe(0);
+        expect(await readFile(file, "utf8")).toBe(manifest.replace("1.2.3", "1.2.4"));
+    } finally {
+        await rm(cwd, { recursive: true, force: true });
+    }
+});
+
 test("VSIX only includes distribution files even with new local files", async () => {
     const cwd = await mkdtemp(path.join(os.tmpdir(), "bun-vsix-"));
     try {

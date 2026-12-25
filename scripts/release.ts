@@ -1,17 +1,26 @@
 import { readFile, writeFile } from "node:fs/promises";
 
+import { isRecord } from "../src/bun/json";
+
 const bump = process.argv.slice(2).find((value) => !value.startsWith("--")) ?? "patch";
-if (!["patch", "minor", "major"].includes(bump)) {
+if (bump !== "patch" && bump !== "minor" && bump !== "major") {
     throw new Error("Usage: bun run release [patch|minor|major] [--dry-run]");
 }
 const originalPackage = await readFile("package.json", "utf8");
 const originalChangelog = await readFile("CHANGELOG.md", "utf8");
-const manifest = JSON.parse(originalPackage);
+const manifest: unknown = JSON.parse(originalPackage);
+if (
+    !isRecord(manifest) ||
+    typeof manifest.version !== "string" ||
+    typeof manifest.name !== "string"
+) {
+    throw new Error("Invalid package metadata.");
+}
 if (!/^\d+\.\d+\.\d+$/.test(manifest.version)) {
     throw new Error("Release version must be major.minor.patch.");
 }
 const parts = manifest.version.split(".").map(Number);
-const index = { major: 0, minor: 1, patch: 2 }[bump as "major" | "minor" | "patch"];
+const index = { major: 0, minor: 1, patch: 2 }[bump];
 parts[index]++;
 for (let lower = index + 1; lower < parts.length; lower++) {
     parts[lower] = 0;
@@ -43,7 +52,7 @@ if (process.argv.includes("--dry-run")) {
     }).format(new Date());
     try {
         manifest.version = version;
-        await writeFile("package.json", JSON.stringify(manifest, null, 2) + "\n");
+        await writeFile("package.json", JSON.stringify(manifest, null, 4) + "\n");
         await writeFile(
             "CHANGELOG.md",
             originalChangelog.replace("## Unreleased", `## Unreleased\n\n## ${version} — ${date}`),

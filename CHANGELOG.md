@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.3.1 — 2026-12-25
+
+### Fixed
+
+- Stop workspace writes for unsaved files opened through aliases and changed Bun configurations.
+- Keep workspace commands running when VS Code repeats a notification for the same Bun settings.
+- Check fix reports before writing and report progress when workspace operations stop.
+- Respect repository exclusions in the editor and disabled lint commands in each workspace.
+- Restore Quick Fix for manual diagnostics and run automatic on-save lint only after saving.
+- Limit save delays and show lint status only for supported languages.
+- Reduce memory use during workspace lint and reuse native checks for unchanged editor files.
+
 ## 0.3.0 — 2026-12-21
 
 ### Changed

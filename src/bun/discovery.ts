@@ -3,6 +3,7 @@ import { access, mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { isList, isRecord } from "./json";
 import { Runner } from "./runner";
 
 export interface Runtime {
@@ -158,11 +159,12 @@ export class Discovery {
                                 timeout: 5000,
                             });
                             try {
-                                const report = JSON.parse(result.stdout);
+                                const report: unknown = JSON.parse(result.stdout);
                                 lint =
                                     result.code <= 1 &&
-                                    Array.isArray(report) &&
+                                    isList(report) &&
                                     report.length === 1 &&
+                                    isRecord(report[0]) &&
                                     Array.isArray(report[0].messages);
                                 if (lint && lintHelp.includes("--fix-dry-run")) {
                                     const fixed = await this.runner.run(
@@ -170,9 +172,12 @@ export class Discovery {
                                         [...args, "--fix-dry-run"],
                                         { cwd: probe, input, timeout: 5000 },
                                     );
+                                    const preview: unknown = JSON.parse(fixed.stdout);
                                     fixes =
                                         fixed.code <= 1 &&
-                                        typeof JSON.parse(fixed.stdout)[0]?.output === "string";
+                                        isList(preview) &&
+                                        isRecord(preview[0]) &&
+                                        typeof preview[0].output === "string";
                                 }
                             } catch {
                                 /* Unknown JSON contracts remain disabled. */
@@ -204,7 +209,7 @@ export class Discovery {
                         help,
                     };
                 } catch (error) {
-                    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+                    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
                         errors.push(`${candidate}: ${String(error)}`);
                     }
                 }

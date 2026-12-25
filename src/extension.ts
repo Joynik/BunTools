@@ -1,4 +1,3 @@
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import * as vscode from "vscode";
@@ -6,12 +5,12 @@ import * as vscode from "vscode";
 import { Discovery, type Runtime } from "./bun/discovery";
 import { Runner } from "./bun/runner";
 import { BunConfiguration } from "./configuration/bunfig";
-import { workspaceGroups, workspaceScope } from "./configuration/workspace";
-import { djangoHtml, Formatter, languages, supportedFile } from "./formatter/core";
+import { Formatter, languages, scriptLanguages } from "./formatter/core";
 import { FormattingProvider } from "./formatter/provider";
 import { Linter } from "./linter/core";
 import { fixAllKind, lintSelector, LintService } from "./linter/service";
 import { BunLanguageStatus } from "./status";
+import { WorkspaceOperations } from "./workspace";
 
 export function activate(context: vscode.ExtensionContext) {
     const output = vscode.window.createOutputChannel("Bun Tools");
@@ -23,7 +22,7 @@ export function activate(context: vscode.ExtensionContext) {
             .get<string>("globalConfigPath", "~/.config/bun/bunfig.toml"),
     );
     const formatter = new Formatter(runner, configuration);
-    const notified = new Set<string>();
+    const notified = new Map<string, number>();
     const log = (message: string, level: "error" | "warn" | "info" | "debug" = "info") => {
         const levels = ["error", "warn", "info", "debug"];
         const setting = vscode.workspace
@@ -35,8 +34,13 @@ export function activate(context: vscode.ExtensionContext) {
     };
     const reportError = (message: string) => {
         log(message, "error");
-        if (!notified.has(message)) {
-            notified.add(message);
+        const now = Date.now();
+        if ((notified.get(message) ?? 0) <= now) {
+            notified.delete(message);
+            if (notified.size >= 64) {
+                notified.delete(notified.keys().next().value!);
+            }
+            notified.set(message, now + 60000);
             void vscode.window
                 .showWarningMessage(`Bun Tools: ${message}`, "Show Output")
                 .then((choice) => {
@@ -47,7 +51,10 @@ export function activate(context: vscode.ExtensionContext) {
         }
     };
     const linter = new Linter(runner, configuration);
-    const lintService = new LintService(discovery, linter, reportError, log);
+    const lintService = new LintService(discovery, linter, reportError, log, (folder, changed) =>
+        operations.invalidate(folder, changed),
+    );
+    const operations = new WorkspaceOperations(runner, formatter, linter, lintService, log);
     const provider = new FormattingProvider(discovery, formatter, reportError, (message) =>
         log(message, "debug"),
     );
@@ -73,17 +80,13 @@ export function activate(context: vscode.ExtensionContext) {
         }),
         vscode.commands.registerCommand(
             "bunTools.applyFix",
-            (uri: string, version: number, fix: import("./linter/core").Fix) =>
-                lintService.applyFix(uri, version, fix),
+            (uri: string, snapshotId: number, fix: import("./linter/core").Fix) =>
+                lintService.applyFix(uri, snapshotId, fix),
         ),
         vscode.languages.registerDocumentFormattingEditProvider(selector, provider),
         vscode.languages.registerDocumentRangeFormattingEditProvider(
             selector.filter(
-                (item) =>
-                    typeof item === "object" &&
-                    ["javascript", "javascriptreact", "typescript", "typescriptreact"].includes(
-                        item.language ?? "",
-                    ),
+                (item) => typeof item === "object" && scriptLanguages.includes(item.language ?? ""),
             ),
             provider,
         ),
@@ -174,271 +177,6 @@ export function activate(context: vscode.ExtensionContext) {
                 .get<string>("bunPath"),
         });
     }
-    function dirtyIn(folder: vscode.WorkspaceFolder): boolean {
-        return vscode.workspace.textDocuments.some(
-            (document) =>
-                document.isDirty &&
-                vscode.workspace.getWorkspaceFolder(document.uri)?.uri.toString() ===
-                    folder.uri.toString(),
-        );
-    }
-    function ownsFile(folder: vscode.WorkspaceFolder) {
-        return (file: string) =>
-            vscode.workspace.getWorkspaceFolder(vscode.Uri.file(file))?.uri.toString() ===
-            folder.uri.toString();
-    }
-    let workspaceBusy = false;
-    async function workspaceFormat(check: boolean) {
-        const folder = await chooseFolder();
-        if (!folder) {
-            return;
-        }
-        if (!check && dirtyIn(folder)) {
-            throw new Error(
-                "Save or close unsaved documents in this workspace before formatting it.",
-            );
-        }
-        if (check && dirtyIn(folder)) {
-            void vscode.window.showInformationMessage(
-                "Bun Tools: Check Formatting checks saved files. Unsaved editor changes are not included.",
-            );
-        }
-        const runtime = await runtimeFor(folder.uri);
-        if (!runtime.format) {
-            throw new Error(
-                `Bun ${runtime.version} does not provide the required native formatter. Install Bun 1.4.4 or newer.`,
-            );
-        }
-        if (workspaceBusy) {
-            throw new Error(
-                "A workspace formatting operation is already running. Cancel it or wait for completion.",
-            );
-        }
-        workspaceBusy = true;
-        try {
-            await vscode.window.withProgress(
-                {
-                    location: vscode.ProgressLocation.Notification,
-                    title: check ? "Bun: Check Formatting" : "Bun: Format Workspace",
-                    cancellable: true,
-                },
-                async (progress, token) => {
-                    const controller = new AbortController();
-                    const subscription = token.onCancellationRequested(() => controller.abort());
-                    const edits = vscode.workspace.onDidChangeTextDocument((event) => {
-                        if (!check && event.document.isDirty && dirtyIn(folder)) {
-                            controller.abort();
-                        }
-                    });
-                    const cwd = folder.uri.fsPath;
-                    const signal = controller.signal;
-                    let processed = 0;
-                    try {
-                        const owns = ownsFile(folder);
-                        const allowed = await workspaceScope(cwd, owns);
-                        const batches = await workspaceGroups(
-                            runner,
-                            configuration,
-                            runtime,
-                            "fmt",
-                            cwd,
-                            supportedFile,
-                            signal,
-                            owns,
-                        );
-                        let total = 0;
-                        for (const group of batches) {
-                            const files: string[] = [];
-                            for (const file of group.files) {
-                                signal.throwIfAborted();
-                                if (
-                                    /\.html?$/i.test(file) &&
-                                    djangoHtml(file, await readFile(file, "utf8"))
-                                ) {
-                                    log(`Skipped HTML with template markers: ${file}`, "debug");
-                                    continue;
-                                }
-                                files.push(file);
-                            }
-                            group.files = files;
-                            total += files.length;
-                        }
-                        let different = false;
-                        for (const { config: batchConfig, files: batch } of batches) {
-                            if (!batch.length) {
-                                continue;
-                            }
-                            signal.throwIfAborted();
-                            if (!check && dirtyIn(folder)) {
-                                throw new Error(
-                                    "An editor has unsaved changes. Workspace formatting stopped; earlier batches may have completed.",
-                                );
-                            }
-                            await formatter.ensureNative(runtime, cwd, batch, signal, batchConfig);
-                            for (const file of batch) {
-                                if (!(await allowed(file))) {
-                                    throw new Error(
-                                        "Workspace file changed or left the selected folder.",
-                                    );
-                                }
-                            }
-                            // The doctor may take time. Recheck dirty editors immediately before writing.
-                            if (!check && dirtyIn(folder)) {
-                                throw new Error(
-                                    "An editor has unsaved changes. Workspace formatting stopped.",
-                                );
-                            }
-                            const result = await runner.run(
-                                runtime.path,
-                                [
-                                    ...batchConfig.prefix,
-                                    "fmt",
-                                    "--no-script",
-                                    ...(check ? ["--check"] : []),
-                                    ...batch,
-                                ],
-                                { cwd: batchConfig.cwd, signal, timeout: 120000 },
-                            );
-                            if (result.code > (check ? 1 : 0) || result.code < 0) {
-                                throw new Error(
-                                    `Bun workspace formatting failed (${result.code}). Earlier batches may have completed.`,
-                                );
-                            }
-                            if (result.code === 1) {
-                                different = true;
-                            }
-                            // Bun prints paths and summaries on stdout. Do not log stderr source excerpts.
-                            if (result.stdout) {
-                                log(result.stdout.trim());
-                            }
-                            processed += batch.length;
-                            progress.report({
-                                message: `${processed}/${total} files`,
-                                increment: (batch.length / total) * 100,
-                            });
-                        }
-                        const summary = check
-                            ? `Checked ${processed} saved files. ${different ? "Formatting changes are needed." : "Formatting is current."}`
-                            : `Formatted ${processed} files. Bun ignore rules and supported language exclusions applied.`;
-                        log(summary);
-                        void vscode.window.showInformationMessage(`Bun Tools: ${summary}`);
-                    } catch (error) {
-                        if (signal.aborted) {
-                            log(
-                                `Workspace operation cancelled after ${processed} files. Completed edits remain on disk.`,
-                                "warn",
-                            );
-                            void vscode.window.showInformationMessage(
-                                "Bun Tools: Cancelled. Completed workspace edits remain on disk.",
-                            );
-                        } else {
-                            throw error;
-                        }
-                    } finally {
-                        subscription.dispose();
-                        edits.dispose();
-                    }
-                },
-            );
-        } finally {
-            workspaceBusy = false;
-        }
-    }
-    async function workspaceLint(fix: boolean) {
-        const folder = await chooseFolder();
-        if (!folder) {
-            return;
-        }
-        const runtime = await runtimeFor(folder.uri);
-        if (!runtime.lint) {
-            throw new Error(runtime.lintReason);
-        }
-        if (fix && !runtime.fixes) {
-            throw new Error("This Bun has no verified fix support.");
-        }
-        if (workspaceBusy) {
-            throw new Error("Another workspace operation is already running.");
-        }
-        if (fix && dirtyIn(folder)) {
-            throw new Error("Save or close unsaved documents before fixing the workspace.");
-        }
-        workspaceBusy = true;
-        try {
-            await vscode.window.withProgress(
-                {
-                    location: vscode.ProgressLocation.Notification,
-                    title: fix ? "Bun: Fix Workspace" : "Bun: Lint Workspace",
-                    cancellable: true,
-                },
-                async (_progress, token) => {
-                    const controller = new AbortController();
-                    const cancellation = token.onCancellationRequested(() => controller.abort());
-                    const changed = vscode.workspace.onDidChangeTextDocument((event) => {
-                        if (fix && event.document.isDirty && dirtyIn(folder)) {
-                            controller.abort();
-                        }
-                    });
-                    const versions = new Map(
-                        vscode.workspace.textDocuments.map((document) => [
-                            document.uri.toString(),
-                            document.version,
-                        ]),
-                    );
-                    const configurationVersion = lintService.configurationVersion(folder);
-                    try {
-                        if (!fix && dirtyIn(folder)) {
-                            void vscode.window.showInformationMessage(
-                                "Bun Tools: Workspace lint checks saved files. Dirty documents keep their editor diagnostics.",
-                            );
-                        }
-                        const reports = await linter.run(runtime, folder.uri.fsPath, ["."], {
-                            fix,
-                            write: fix,
-                            owns: ownsFile(folder),
-                            signal: controller.signal,
-                            typeAware: vscode.workspace
-                                .getConfiguration("bunTools", folder.uri)
-                                .get("lint.typeAware", false),
-                        });
-                        if (lintService.configurationVersion(folder) !== configurationVersion) {
-                            log(
-                                "Workspace configuration changed during lint. Run Bun Tools: Lint Workspace again.",
-                            );
-                            return;
-                        }
-                        lintService.clearWorkspace(folder, versions);
-                        lintService.publishWorkspace(reports, folder, versions);
-                        if (fix) {
-                            lintService.recheckOpen(folder, versions);
-                        }
-                        const count = reports.reduce(
-                            (sum, report) => sum + report.messages.length,
-                            0,
-                        );
-                        log(
-                            `${fix ? "Fixed" : "Linted"} ${reports.length} files; ${count} remaining problems.`,
-                        );
-                        void vscode.window.showInformationMessage(
-                            `Bun Tools: ${fix ? "Fixed" : "Linted"} ${reports.length} files; ${count} remaining problems.`,
-                        );
-                    } catch (error) {
-                        if (controller.signal.aborted) {
-                            void vscode.window.showInformationMessage(
-                                "Bun Tools: Cancelled. Completed workspace fixes remain on disk.",
-                            );
-                        } else {
-                            throw error;
-                        }
-                    } finally {
-                        cancellation.dispose();
-                        changed.dispose();
-                    }
-                },
-            );
-        } finally {
-            workspaceBusy = false;
-        }
-    }
     const command = (name: string, handler: () => unknown) =>
         context.subscriptions.push(
             vscode.commands.registerCommand(`bunTools.${name}`, async () => {
@@ -449,10 +187,35 @@ export function activate(context: vscode.ExtensionContext) {
                 }
             }),
         );
-    command("formatWorkspace", () => workspaceFormat(false));
-    command("checkFormatting", () => workspaceFormat(true));
-    command("lintWorkspace", () => workspaceLint(false));
-    command("fixWorkspace", () => workspaceLint(true));
+    for (const name of [
+        "formatWorkspace",
+        "checkFormatting",
+        "lintWorkspace",
+        "fixWorkspace",
+    ] as const) {
+        command(name, async () => {
+            const folder = await chooseFolder();
+            if (!folder) {
+                return;
+            }
+            const lint = name === "lintWorkspace" || name === "fixWorkspace";
+            if (
+                lint &&
+                !vscode.workspace.getConfiguration("bunTools", folder.uri).get("lint.enable", true)
+            ) {
+                void vscode.window.showInformationMessage(
+                    "Bun Tools: Lint is disabled in this folder.",
+                );
+                return;
+            }
+            const version = lintService.configurationVersion(folder);
+            const runtime = await runtimeFor(folder.uri);
+            if (version !== lintService.configurationVersion(folder)) {
+                throw new Error("Workspace configuration changed. Run the command again.");
+            }
+            await operations.run(name, folder, runtime);
+        });
+    }
     command("fixCurrentFile", () => lintService.fixCurrent());
     command("restart", restart);
     command("showOutput", () => output.show());
@@ -479,10 +242,7 @@ export function activate(context: vscode.ExtensionContext) {
             revision: runtime.revision,
             workspace: folder?.uri.fsPath ?? "(no workspace)",
             documentFormatting: runtime.format,
-            selectionFormatting:
-                runtime.format && runtime.range
-                    ? ["javascript", "javascriptreact", "typescript", "typescriptreact"]
-                    : [],
+            selectionFormatting: runtime.format && runtime.range ? scriptLanguages : [],
             languages: Object.keys(languages),
             nativeLintAdvertised: runtime.nativeLintAdvertised,
             diagnostics: runtime.lint,

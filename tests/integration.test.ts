@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { Discovery, type Runtime } from "../src/bun/discovery";
+import { isRecord } from "../src/bun/json";
 import { Runner } from "../src/bun/runner";
 import { Formatter, languages, minimalEdit, supportedFile } from "../src/formatter/core";
 
@@ -140,7 +141,14 @@ test("rejects external formatter delegation without calling external engine", as
         ["fmt", "--no-script", "--doctor", "--format=json", "."],
         { cwd: project },
     );
-    const report = JSON.parse(inspection.stdout);
+    const report: unknown = JSON.parse(inspection.stdout);
+    if (
+        !isRecord(report) ||
+        !isRecord(report.plugins) ||
+        !Array.isArray(report.plugins.not_installed)
+    ) {
+        throw new Error("Invalid formatter doctor report.");
+    }
     // Missing external plugins are not installed by doctor and never used for document formatting.
     expect(report.plugins.not_installed.length).toBeGreaterThan(0);
     expect(supportedFile("index.astro")).toBe(false);

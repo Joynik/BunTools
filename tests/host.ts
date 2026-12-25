@@ -8,12 +8,26 @@ import { Discovery } from "../src/bun/discovery";
 import { Runner } from "../src/bun/runner";
 import { Linter } from "../src/linter/core";
 import { LintService } from "../src/linter/service";
+import { checkEditor } from "./editor";
+
+function isCheck(value: unknown): value is () => Promise<void> {
+    return typeof value === "function";
+}
+
+function commandArguments(command: vscode.Command): unknown[] {
+    return command.arguments ?? [];
+}
 
 export async function run() {
-    const extension = vscode.extensions.getExtension("kira.bun-tools");
+    type Api = ReturnType<typeof import("../src/extension").activate>;
+    const extension = vscode.extensions.getExtension<Api>("kira.bun-tools");
     assert.ok(extension, "Extension must be installed in development host");
     await extension.activate();
-    await require("./vscode/extension.test.cjs")();
+    const checkCommands: unknown = require("./vscode/extension.test.cjs");
+    if (!isCheck(checkCommands)) {
+        throw new Error("Missing command checks.");
+    }
+    await checkCommands();
     const folders = vscode.workspace.workspaceFolders!;
     assert.equal(folders.length, 2);
     let checks = 0;
@@ -50,7 +64,7 @@ export async function run() {
     await apply(doc, edits);
     assert.equal(doc.getText(), 'export const value = { message: "😀" }\n');
     check("provider formats current unsaved content without writing source");
-    const languageStatus = extension.exports.languageStatus as vscode.LanguageStatusItem;
+    const languageStatus = extension.exports.languageStatus;
     const statusDeadline = Date.now() + 5000;
     while (languageStatus.busy && Date.now() < statusDeadline) {
         await new Promise((resolve) => setTimeout(resolve, 20));
@@ -71,7 +85,7 @@ export async function run() {
     const b = path.join(folders[1].uri.fsPath, "other.ts");
     await writeFile(b, "export const other={x:1}");
     const other = await vscode.workspace.openTextDocument(b);
-    await apply(other, (await format(other))!);
+    await apply(other, await format(other));
     assert.equal(other.getText(), "export const other = { x: 1 };\n");
     check("multi-root selects the matching bunfig.toml");
     await other.save();
@@ -166,11 +180,11 @@ export async function run() {
     );
     const quick = actions?.find((action) => action.title.startsWith("Bun: Fix"));
     assert.ok(quick?.command);
-    await vscode.commands.executeCommand(quick.command.command, ...(quick.command.arguments ?? []));
+    await vscode.commands.executeCommand(quick.command.command, ...commandArguments(quick.command));
     assert.ok(lintDoc.getText().startsWith("const count"));
     assert.equal(await readFile(lintFile, "utf8"), "let count=1;\nconsole.log(count);\n");
     check("Quick Fix applies native fix to editor and preserves saved file");
-    await vscode.commands.executeCommand(quick.command.command, ...(quick.command.arguments ?? []));
+    await vscode.commands.executeCommand(quick.command.command, ...commandArguments(quick.command));
     assert.ok(lintDoc.getText().startsWith("const count"));
     check("stale Quick Fix version is ignored");
     const replace = async (text: string) => {
@@ -253,6 +267,18 @@ export async function run() {
         (message) => refreshMessages.push(message),
     );
     try {
+        // Run before the watcher tests write bunfig.toml. A single write can
+        // deliver several asynchronous events in the affected root.
+        const pendingPath = path.join(folders[0].uri.fsPath, "pending-fix.ts");
+        await writeFile(pendingPath, "let value=1; console.log(value);");
+        const pendingDoc = await vscode.workspace.openTextDocument(pendingPath);
+        const firstFix = refreshService.fixedEdits(pendingDoc);
+        refreshService.refresh(folders[1]);
+        assert.ok((await firstFix).length, "another root must not invalidate pending fixes");
+        const staleFix = refreshService.fixedEdits(pendingDoc);
+        refreshService.refresh(folders[0]);
+        assert.deepEqual(await staleFix, []);
+        check("Only the affected root invalidates pending editor fixes");
         const laterFile = path.join(folders[0].uri.fsPath, "opened-later.ts");
         await writeFile(laterFile, "debugger;");
         const laterDoc = await vscode.workspace.openTextDocument(laterFile);
@@ -316,6 +342,14 @@ export async function run() {
             () => refreshService.configurationVersion(folders[0]) !== beforeRestore,
             "restored config observed",
         );
+        const restoredVersion = refreshService.configurationVersion(folders[0]);
+        await refreshService.configurationChanged(vscode.Uri.file(localConfig));
+        assert.equal(
+            refreshService.configurationVersion(folders[0]),
+            restoredVersion,
+            "A duplicate bunfig event must not invalidate operations started after restoration",
+        );
+        check("Repeated notifications for the same Bun configuration preserve running operations");
     } finally {
         refreshService.dispose();
         refreshRunner.dispose();
@@ -472,5 +506,6 @@ export async function run() {
     );
     assert.equal(settingsInfo.configuration.format.source, "global");
     check("User settings outside the project use the configured global file");
+    await checkEditor(folders[0], languageStatus, check);
     console.log(`HOST RESULT: ${checks} checks passed`);
 }

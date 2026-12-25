@@ -124,11 +124,13 @@ test("parser rejects malformed output and invalid coordinates or fixes", () => {
 test("debounce coalesces requests and aborts obsolete in-flight work", async () => {
     const scheduler = new Scheduler();
     const calls: string[] = [];
-    scheduler.schedule("a", 30, async () => {
+    scheduler.schedule("a", 30, () => {
         calls.push("old");
+        return Promise.resolve();
     });
-    scheduler.schedule("a", 10, async () => {
+    scheduler.schedule("a", 10, () => {
         calls.push("new");
+        return Promise.resolve();
     });
     await new Promise((resolve) => setTimeout(resolve, 50));
     expect(calls).toEqual(["new"]);
@@ -183,4 +185,40 @@ test("stdin fixes respect ignores through a directory alias and keep virtual pat
     const [result] = await linter.run(runtime, alias, [virtual], options);
     expect(result.filePath).toBe(virtual);
     expect(result.output).toStartWith("const x");
+});
+
+test("workspace results discard source and disk fix output", async () => {
+    const dir = await mkdtemp(path.join(cwd, "compact-"));
+    const file = path.join(dir, "a.ts");
+    await writeFile(file, "let x=1;console.log(x);");
+    const [report] = await linter.run(runtime, dir, ["."]);
+    expect(report.messages.length).toBeGreaterThan(0);
+    expect(report).not.toHaveProperty("source");
+    const [fixed] = await linter.run(runtime, dir, ["."], { fix: true, write: true });
+    expect(fixed).not.toHaveProperty("output");
+    expect(await readFile(file, "utf8")).toStartWith("const");
+});
+
+test("disk fixes split large reports before the process output limit", async () => {
+    const dir = await mkdtemp(path.join(cwd, "large-"));
+    const input = "let x=1;console.log(x);\n//" + "a".repeat(1150000);
+    for (let i = 0; i < 30; i++) {
+        await writeFile(path.join(dir, i + ".ts"), input);
+    }
+    const reports = await linter.run(runtime, dir, ["."], { fix: true, write: true });
+    expect(reports).toHaveLength(30);
+    for (const report of reports) {
+        expect((await readFile(report.filePath, "utf8")).startsWith("const")).toBe(true);
+    }
+});
+
+test("an oversized single fix report fails before modifying the source", async () => {
+    const dir = await mkdtemp(path.join(cwd, "oversize-"));
+    const file = path.join(dir, "big.ts");
+    const input = "let x=1;console.log(x);\n//" + "x".repeat(33 * 1024 * 1024);
+    await writeFile(file, input);
+    await expect(linter.run(runtime, dir, ["."], { fix: true, write: true })).rejects.toThrow(
+        "32 MiB",
+    );
+    expect((await readFile(file, "utf8")) === input).toBe(true);
 });

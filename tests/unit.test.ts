@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { candidates, Discovery } from "../src/bun/discovery";
+import { isList, isRecord } from "../src/bun/json";
 import { Runner } from "../src/bun/runner";
 
 test("explicit path is authoritative and relative to its workspace", () => {
@@ -129,7 +130,20 @@ test("Markdown, TOML, Django HTML and arbitrary languages are excluded", () => {
     expect(djangoHtml("a.vue", "<p>{{ message }}</p>")).toBe(false);
 });
 test("manifest does not override default formatter or official Bun commands", async () => {
-    const manifest = await Bun.file(new URL("../package.json", import.meta.url)).json();
+    const manifest: unknown = await Bun.file(new URL("../package.json", import.meta.url)).json();
+    if (
+        !isRecord(manifest) ||
+        !isRecord(manifest.contributes) ||
+        !isRecord(manifest.capabilities) ||
+        !isRecord(manifest.capabilities.untrustedWorkspaces) ||
+        !isList(manifest.contributes.commands) ||
+        !manifest.contributes.commands.every(
+            (entry): entry is { command: string } =>
+                isRecord(entry) && typeof entry.command === "string",
+        )
+    ) {
+        throw new Error("Invalid extension manifest.");
+    }
     expect(manifest.extensionDependencies).toBeUndefined();
     expect(manifest.contributes.configurationDefaults).toBeUndefined();
     expect(
@@ -189,7 +203,7 @@ test("quoted Windows PATH and delegated formatter reports are handled safely", a
     const formatter = new Formatter(runner);
     const runtime = {
         path: "/fake/bun",
-    } as import("../src/bun/discovery").Runtime;
+    };
     try {
         for (const report of [
             null,
@@ -204,11 +218,12 @@ test("quoted Windows PATH and delegated formatter reports are handled safely", a
                 plugins: { by_prettier: [] },
             },
         ]) {
-            runner.run = async () => ({
-                code: 0,
-                stdout: JSON.stringify(report),
-                stderr: "",
-            });
+            runner.run = () =>
+                Promise.resolve({
+                    code: 0,
+                    stdout: JSON.stringify(report),
+                    stderr: "",
+                });
             await expect(formatter.ensureNative(runtime, os.tmpdir(), [])).rejects.toThrow();
         }
     } finally {
@@ -219,25 +234,25 @@ test("quoted Windows PATH and delegated formatter reports are handled safely", a
 test("a formatter-only Bun never probes a missing lint command", async () => {
     const runner = new Runner();
     const argsSeen: string[][] = [];
-    runner.run = async (_executable, args) => {
+    runner.run = (_executable, args) => {
         argsSeen.push(args);
         if (args[0] === "--version") {
-            return { code: 0, stdout: "1.4.4\n", stderr: "" };
+            return Promise.resolve({ code: 0, stdout: "1.4.4\n", stderr: "" });
         }
         if (args[0] === "--revision") {
-            return { code: 0, stdout: "1.4.4+old\n", stderr: "" };
+            return Promise.resolve({ code: 0, stdout: "1.4.4+old\n", stderr: "" });
         }
         if (args[0] === "--help") {
-            return { code: 0, stdout: "\n  fmt    Format code\n", stderr: "" };
+            return Promise.resolve({ code: 0, stdout: "\n  fmt    Format code\n", stderr: "" });
         }
         if (args[0] === "fmt") {
-            return {
+            return Promise.resolve({
                 code: 0,
                 stdout: "--stdin-filepath --no-script --doctor --list-files",
                 stderr: "",
-            };
+            });
         }
-        throw new Error("Unexpected probe");
+        return Promise.reject(new Error("Unexpected probe"));
     };
     try {
         const runtime = await new Discovery(runner).get({

@@ -1,5 +1,6 @@
 /** One timer and cancellation controller per URI; stale completion never publishes. */
 export class Scheduler {
+    constructor(private onError: (error: unknown) => void = (error) => console.error(error)) {}
     private jobs = new Map<
         string,
         { controller: AbortController; timer?: ReturnType<typeof setTimeout> }
@@ -12,16 +13,23 @@ export class Scheduler {
             timer: undefined as ReturnType<typeof setTimeout> | undefined,
         };
         this.jobs.set(key, job);
-        job.timer = setTimeout(async () => {
+        const execute = async () => {
             try {
                 if (!controller.signal.aborted) {
                     await task(controller.signal);
+                }
+            } catch (error) {
+                if (!controller.signal.aborted) {
+                    this.onError(error);
                 }
             } finally {
                 if (this.jobs.get(key) === job) {
                     this.jobs.delete(key);
                 }
             }
+        };
+        job.timer = setTimeout(() => {
+            void execute();
         }, delay);
     }
     cancel(key: string) {

@@ -43,10 +43,10 @@ value disables the global fallback. Multi-root projects resolve independently.
 
 - `bunTools.bunPath`: optional executable path.
 - `bunTools.format.enable`: enable formatting.
-- `bunTools.lint.enable`: enable diagnostics.
-- `bunTools.lint.run`: `onType`, `onSave` or `manual`.
+- `bunTools.lint.enable`: enable diagnostics, lint commands and fixes.
+- `bunTools.lint.run`: `onType`, `onSave` or `manual`. Only `onType` checks files on open.
 - `bunTools.lint.debounce`: typing delay; default 400 ms.
-- `bunTools.lint.fixOnSave`: safe fixes on save; default off.
+- `bunTools.lint.fixOnSave`: opt in to safe fixes on save. Slow fixes stop after one second.
 - `bunTools.lint.typeAware`: native type-aware rules; default off.
 
 Command Palette: **Format Workspace**, **Check Formatting**, **Lint Workspace**,
@@ -54,8 +54,9 @@ Command Palette: **Format Workspace**, **Check Formatting**, **Lint Workspace**,
 **Bun Tools**.
 
 Quick Fix and `source.fixAll.bun` use native safe fixes. Workspace commands operate on saved files.
-Workspace writes refuse dirty editors; cancellation leaves completed edits in place. Imported files
-are read from disk. Unsupported Bun capabilities are reported without fallback engines.
+Workspace writes stop if an editor has unsaved changes, including files opened through aliases.
+Changing project rules stops the operation. Completed edits stay on disk. Bun reads imports from
+disk. Unsupported Bun capabilities are reported without fallback engines.
 
 The `{}` language status menu shows Bun status. **Show Runtime Info** includes the selected
 configuration sources.

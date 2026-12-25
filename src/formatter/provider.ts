@@ -1,10 +1,8 @@
-import os from "node:os";
-import path from "node:path";
-
 import * as vscode from "vscode";
 
 import { Discovery } from "../bun/discovery";
-import { djangoHtml, Formatter, languages, minimalEdit } from "./core";
+import { documentContext, documentEdits } from "../document";
+import { djangoHtml, Formatter, languages } from "./core";
 
 export class FormattingProvider
     implements vscode.DocumentFormattingEditProvider, vscode.DocumentRangeFormattingEditProvider
@@ -50,7 +48,7 @@ export class FormattingProvider
         }
         const source = document.getText(),
             version = document.version;
-        if (document.languageId === "html" && /{%|{{/.test(source)) {
+        if (djangoHtml(document.uri.fsPath, source, document.languageId)) {
             this.debug(`Skipped HTML with template markers: ${document.uri.toString()}`);
             return [];
         }
@@ -60,23 +58,8 @@ export class FormattingProvider
         this.pending.set(key, controller);
         const cancellation = token.onCancellationRequested(() => controller.abort());
         try {
-            const folder = vscode.workspace.getWorkspaceFolder(document.uri)?.uri.fsPath;
-            const hasSourcePath =
-                document.uri.scheme === "file" || document.uri.scheme === "vscode-userdata";
-            const cwd =
-                folder ?? (hasSourcePath ? path.dirname(document.uri.fsPath) : os.homedir());
-            const runtime = await this.discovery.get({
-                folder,
-                explicit: config.get<string>("bunPath"),
-            });
+            const { file, cwd, runtime } = await documentContext(document, this.discovery);
             controller.signal.throwIfAborted();
-            const file = hasSourcePath
-                ? document.uri.fsPath
-                : path.join(cwd, `untitled${languages[document.languageId]}`);
-            if (djangoHtml(file, source)) {
-                this.debug(`Skipped HTML with template markers: ${document.uri.toString()}`);
-                return [];
-            }
             const output = await this.formatter.format(
                 runtime,
                 cwd,
@@ -94,18 +77,7 @@ export class FormattingProvider
             if (controller.signal.aborted || document.isClosed || document.version !== version) {
                 return [];
             }
-            const edit = minimalEdit(source, output);
-            return edit
-                ? [
-                      vscode.TextEdit.replace(
-                          new vscode.Range(
-                              document.positionAt(edit.start),
-                              document.positionAt(edit.end),
-                          ),
-                          edit.text,
-                      ),
-                  ]
-                : [];
+            return documentEdits(document, source, output);
         } catch (error) {
             if (!controller.signal.aborted) {
                 this.error(`Formatting failed: ${String(error)}`);

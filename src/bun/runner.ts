@@ -5,6 +5,8 @@ export interface RunOptions {
     input?: string;
     signal?: AbortSignal;
     timeout?: number;
+    /** Last filesystem and editor checks after waiting for a process slot. */
+    beforeStart?: () => Promise<void>;
 }
 export interface Result {
     code: number;
@@ -36,6 +38,10 @@ export class Runner {
             await this.acquire(controller.signal);
             acquired = true;
             controller.signal.throwIfAborted();
+            if (options.beforeStart) {
+                await options.beforeStart();
+                controller.signal.throwIfAborted();
+            }
             return await this.execute(executable, args, options, controller.signal);
         } finally {
             if (acquired) {

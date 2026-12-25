@@ -1,29 +1,55 @@
-import os from "node:os";
 import path from "node:path";
 
 import * as vscode from "vscode";
 
-import type { Discovery, Runtime } from "../bun/discovery";
-import { minimalEdit } from "../formatter/core";
+import type { Discovery } from "../bun/discovery";
+import { fileStamp } from "../configuration/bunfig";
+import { documentContext, documentEdits } from "../document";
+import { scriptLanguages } from "../formatter/core";
 import { type Fix, Linter, type LintFile, lintFile, type Message } from "./core";
 import { Scheduler } from "./scheduler";
 
 export const fixAllKind = vscode.CodeActionKind.SourceFixAll.append("bun");
-const lintLanguages = ["javascript", "javascriptreact", "typescript", "typescriptreact"];
-export const lintSelector = lintLanguages.flatMap((language) => [
+
+export const lintSelector = scriptLanguages.flatMap((language) => [
     { language, scheme: "file" },
     { language, scheme: "untitled" },
 ]);
 
+function diagnosticFor(message: Message, document?: vscode.TextDocument) {
+    const range = new vscode.Range(
+        message.line - 1,
+        message.column - 1,
+        (message.endLine ?? message.line) - 1,
+        (message.endColumn ?? message.column + 1) - 1,
+    );
+    const diagnostic = new vscode.Diagnostic(
+        document ? document.validateRange(range) : range,
+        message.message,
+        message.severity === 2
+            ? vscode.DiagnosticSeverity.Error
+            : vscode.DiagnosticSeverity.Warning,
+    );
+    diagnostic.source = "Bun";
+    if (message.ruleId) {
+        diagnostic.code = message.ruleId;
+    }
+    return diagnostic;
+}
+
+function openDocuments() {
+    return new Map(vscode.workspace.textDocuments.map((doc) => [doc.uri.toString(), doc]));
+}
+
 export class LintService implements vscode.CodeActionProvider {
     readonly diagnostics = vscode.languages.createDiagnosticCollection("Bun");
-    private scheduler = new Scheduler();
+    private scheduler = new Scheduler((error) => this.error("Lint failed: " + String(error)));
     private snapshots = new Map<
         string,
         {
             id: number;
             version: number;
-            entries: { diagnostic: vscode.Diagnostic; fix?: Fix }[];
+            entries: { diagnostic: vscode.Diagnostic; fix?: Fix; rule: string | null }[];
         }
     >();
     private subscriptions: vscode.Disposable[] = [];
@@ -31,11 +57,14 @@ export class LintService implements vscode.CodeActionProvider {
     private refreshSerial = 0;
     private globalVersion = 0;
     private rootVersions = new Map<string, number>();
+    private bunfigStamps = new Map<string, string>();
+    private disposed = false;
     constructor(
         private discovery: Discovery,
         private linter: Linter,
         private error: (message: string) => void,
         private info: (message: string) => void,
+        private invalidated?: (folder?: vscode.WorkspaceFolder, changed?: vscode.Uri) => void,
     ) {
         this.subscriptions.push(
             vscode.workspace.onDidOpenTextDocument((document) => this.schedule(document, "open")),
@@ -57,7 +86,7 @@ export class LintService implements vscode.CodeActionProvider {
                     config.get("lint.fixOnSave", false) &&
                     this.supported(event.document)
                 ) {
-                    event.waitUntil(this.fixedEdits(event.document));
+                    event.waitUntil(this.saveEdits(event.document));
                 }
             }),
         );
@@ -65,11 +94,14 @@ export class LintService implements vscode.CodeActionProvider {
         const watcher = vscode.workspace.createFileSystemWatcher(
             "**/{bunfig.toml,.editorconfig,.prettierrc*,.prettierignore,.eslintignore,.oxfmtrc*,.oxlintrc*,eslint.config.*,.eslintrc*,tsconfig*.json,package.json,.gitignore}",
         );
+        const changed = (uri: vscode.Uri) => {
+            void this.configurationChanged(uri);
+        };
         this.subscriptions.push(
             watcher,
-            watcher.onDidChange((uri) => this.refresh(vscode.workspace.getWorkspaceFolder(uri))),
-            watcher.onDidCreate((uri) => this.refresh(vscode.workspace.getWorkspaceFolder(uri))),
-            watcher.onDidDelete((uri) => this.refresh(vscode.workspace.getWorkspaceFolder(uri))),
+            watcher.onDidChange(changed),
+            watcher.onDidCreate(changed),
+            watcher.onDidDelete(changed),
         );
         for (const document of vscode.workspace.textDocuments) {
             this.schedule(document, "open");
@@ -78,39 +110,44 @@ export class LintService implements vscode.CodeActionProvider {
     private supported(document: vscode.TextDocument): boolean {
         return (
             vscode.workspace.isTrusted &&
-            lintLanguages.includes(document.languageId) &&
+            scriptLanguages.includes(document.languageId) &&
             ["file", "untitled"].includes(document.uri.scheme)
         );
     }
     private config(document: vscode.TextDocument) {
         return vscode.workspace.getConfiguration("bunTools", document.uri);
     }
-    private async context(
-        document: vscode.TextDocument,
-    ): Promise<{ runtime: Runtime; cwd: string; file: string }> {
-        const folder = vscode.workspace.getWorkspaceFolder(document.uri)?.uri.fsPath;
-        const cwd =
-            folder ??
-            (document.uri.scheme === "file" ? path.dirname(document.uri.fsPath) : os.homedir());
-        const runtime = await this.discovery.get({
-            folder,
-            explicit: this.config(document).get<string>("bunPath"),
+    // VS Code shares a 1.5 second budget across all will-save participants.
+    async saveEdits(document: vscode.TextDocument) {
+        const controller = new AbortController();
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const limit = new Promise<vscode.TextEdit[]>((resolve) => {
+            timer = setTimeout(() => {
+                controller.abort();
+                resolve([]);
+                this.info("Bun fixes skipped because the save deadline expired.");
+            }, 1000);
         });
-        const extension = document.languageId.includes("typescript")
-            ? document.languageId.endsWith("react")
-                ? ".tsx"
-                : ".ts"
-            : document.languageId.endsWith("react")
-              ? ".jsx"
-              : ".js";
-        return {
-            runtime,
-            cwd,
-            file:
-                document.uri.scheme === "file"
-                    ? document.uri.fsPath
-                    : path.join(cwd, `untitled${extension}`),
-        };
+        try {
+            return await Promise.race([this.fixedEdits(document, undefined, controller), limit]);
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+    private async diagnosticsFor(document: vscode.TextDocument, signal: AbortSignal) {
+        const { runtime, cwd, file } = await documentContext(document, this.discovery);
+        if (signal.aborted || !runtime.lint) {
+            return [];
+        }
+        const reports = await this.linter.run(runtime, cwd, [file], {
+            input: document.getText(),
+            typeAware: this.config(document).get("lint.typeAware", false),
+            signal,
+        });
+        return (
+            reports.find((entry) => path.resolve(entry.filePath) === path.resolve(file))
+                ?.messages ?? []
+        );
     }
     schedule(document: vscode.TextDocument, trigger: "open" | "change" | "save") {
         const key = document.uri.toString();
@@ -119,7 +156,7 @@ export class LintService implements vscode.CodeActionProvider {
         const run = config.get<string>("lint.run", "onType");
         if (
             trigger === "open" &&
-            run === "manual" &&
+            run !== "onType" &&
             !document.isDirty &&
             this.supported(document) &&
             config.get("lint.enable", true)
@@ -132,7 +169,7 @@ export class LintService implements vscode.CodeActionProvider {
         if (!this.supported(document) || !config.get("lint.enable", true)) {
             return;
         }
-        if (run === "manual" || (trigger === "change" && run !== "onType")) {
+        if (run === "manual" || (trigger !== "save" && run !== "onType")) {
             return;
         }
         const version = document.version;
@@ -140,52 +177,20 @@ export class LintService implements vscode.CodeActionProvider {
             key,
             trigger === "change" ? config.get<number>("lint.debounce", 400) : 0,
             async (signal) => {
-                try {
-                    const { runtime, cwd, file } = await this.context(document);
-                    if (signal.aborted || !runtime.lint) {
-                        return;
-                    }
-                    const reports = await this.linter.run(runtime, cwd, [file], {
-                        input: document.getText(),
-                        typeAware: config.get("lint.typeAware", false),
-                        signal,
-                    });
-                    if (!signal.aborted && !document.isClosed && document.version === version) {
-                        this.publish(
-                            document,
-                            reports.find(
-                                (entry) => path.resolve(entry.filePath) === path.resolve(file),
-                            )?.messages ?? [],
-                        );
-                    }
-                } catch (error) {
-                    if (!signal.aborted) {
-                        this.error(`Lint failed: ${String(error)}`);
-                    }
+                const messages = await this.diagnosticsFor(document, signal);
+                if (!signal.aborted && !document.isClosed && document.version === version) {
+                    this.publish(document, messages);
                 }
             },
         );
     }
     private publish(document: vscode.TextDocument, messages: Message[]) {
-        const entries = messages.map((message) => {
-            const start = new vscode.Position(message.line - 1, message.column - 1);
-            const end = new vscode.Position(
-                (message.endLine ?? message.line) - 1,
-                (message.endColumn ?? message.column + 1) - 1,
-            );
-            const diagnostic = new vscode.Diagnostic(
-                document.validateRange(new vscode.Range(start, end)),
-                message.message,
-                message.severity === 2
-                    ? vscode.DiagnosticSeverity.Error
-                    : vscode.DiagnosticSeverity.Warning,
-            );
-            diagnostic.source = "Bun";
-            if (message.ruleId) {
-                diagnostic.code = message.ruleId;
-            }
-            return { diagnostic, fix: message.fix };
-        });
+        const entries = messages.map((message) => ({
+            diagnostic: diagnosticFor(message, document),
+            fix: message.fix,
+            rule: message.ruleId,
+        }));
+
         this.snapshots.set(document.uri.toString(), {
             id: ++this.nextSnapshotId,
             version: document.version,
@@ -199,19 +204,22 @@ export class LintService implements vscode.CodeActionProvider {
     async fixedEdits(
         document: vscode.TextDocument,
         token?: vscode.CancellationToken,
+        controller = new AbortController(),
     ): Promise<vscode.TextEdit[]> {
-        if (!this.supported(document)) {
+        if (!this.supported(document) || !this.config(document).get("lint.enable", true)) {
             return [];
         }
+        const folder = vscode.workspace.getWorkspaceFolder(document.uri);
+        const generation = this.configurationVersion(folder);
         const version = document.version,
             source = document.getText();
-        const controller = new AbortController();
         const subscription = token?.onCancellationRequested(() => controller.abort());
         if (token?.isCancellationRequested) {
             controller.abort();
         }
         try {
-            const { runtime, cwd, file } = await this.context(document);
+            const { runtime, cwd, file } = await documentContext(document, this.discovery);
+            controller.signal.throwIfAborted();
             if (!runtime.fixes) {
                 throw new Error(runtime.lintReason || "Native lint fixes are unavailable.");
             }
@@ -221,7 +229,12 @@ export class LintService implements vscode.CodeActionProvider {
                 typeAware: this.config(document).get("lint.typeAware", false),
                 signal: controller.signal,
             });
-            if (controller.signal.aborted || document.isClosed || document.version !== version) {
+            if (
+                controller.signal.aborted ||
+                generation !== this.configurationVersion(folder) ||
+                document.isClosed ||
+                document.version !== version
+            ) {
                 return [];
             }
             const report = reports.find(
@@ -230,18 +243,7 @@ export class LintService implements vscode.CodeActionProvider {
             if (report?.output === undefined) {
                 return [];
             }
-            const edit = minimalEdit(source, report.output);
-            return edit
-                ? [
-                      vscode.TextEdit.replace(
-                          new vscode.Range(
-                              document.positionAt(edit.start),
-                              document.positionAt(edit.end),
-                          ),
-                          edit.text,
-                      ),
-                  ]
-                : [];
+            return documentEdits(document, source, report.output);
         } catch (error) {
             if (!controller.signal.aborted) {
                 this.error(`Fix failed: ${String(error)}`);
@@ -272,6 +274,8 @@ export class LintService implements vscode.CodeActionProvider {
         const snapshot = this.snapshots.get(uri);
         if (
             !document ||
+            !this.supported(document) ||
+            !this.config(document).get("lint.enable", true) ||
             !snapshot ||
             snapshot.id !== snapshotId ||
             document.version !== snapshot.version ||
@@ -306,7 +310,44 @@ export class LintService implements vscode.CodeActionProvider {
             action.edit.set(document.uri, edits);
             return [action];
         }
-        const snapshot = this.snapshots.get(document.uri.toString());
+        const key = document.uri.toString();
+        // Closed-file diagnostics have no editor version. Validate fixes against the
+        // current buffer on demand instead of retaining source text for every file.
+        if (
+            !this.snapshots.has(key) &&
+            !document.isDirty &&
+            this.diagnostics.get(document.uri)?.length &&
+            context.diagnostics.some((d) => d.source === "Bun")
+        ) {
+            const version = document.version;
+            const folder = vscode.workspace.getWorkspaceFolder(document.uri);
+            const generation = this.configurationVersion(folder);
+            const controller = new AbortController();
+            const cleanup = token.onCancellationRequested(() => controller.abort());
+            try {
+                if (token.isCancellationRequested) {
+                    return [];
+                }
+                const messages = await this.diagnosticsFor(document, controller.signal);
+                if (
+                    controller.signal.aborted ||
+                    document.isClosed ||
+                    version !== document.version ||
+                    generation !== this.configurationVersion(folder)
+                ) {
+                    return [];
+                }
+                this.publish(document, messages);
+            } catch (error) {
+                if (!controller.signal.aborted) {
+                    this.error("Quick Fix failed: " + String(error));
+                }
+                return [];
+            } finally {
+                cleanup.dispose();
+            }
+        }
+        const snapshot = this.snapshots.get(key);
         if (!snapshot || snapshot.version !== document.version) {
             return [];
         }
@@ -323,7 +364,7 @@ export class LintService implements vscode.CodeActionProvider {
             )
             .map((entry) => {
                 const action = new vscode.CodeAction(
-                    `Bun: Fix ${String(entry.diagnostic.code ?? "problem")}`,
+                    `Bun: Fix ${entry.rule ?? "problem"}`,
                     vscode.CodeActionKind.QuickFix,
                 );
                 action.diagnostics = [entry.diagnostic];
@@ -341,6 +382,7 @@ export class LintService implements vscode.CodeActionProvider {
         root: vscode.WorkspaceFolder,
         versions: Map<string, number>,
     ) {
+        const open = openDocuments();
         for (const report of reports) {
             const uri = vscode.Uri.file(report.filePath);
             if (
@@ -349,9 +391,7 @@ export class LintService implements vscode.CodeActionProvider {
             ) {
                 continue;
             }
-            const document = vscode.workspace.textDocuments.find(
-                (entry) => entry.uri.toString() === uri.toString(),
-            );
+            const document = open.get(uri.toString());
             if (document) {
                 if (!document.isDirty && document.version === versions.get(uri.toString())) {
                     this.publish(document, report.messages);
@@ -359,33 +399,13 @@ export class LintService implements vscode.CodeActionProvider {
             } else {
                 this.diagnostics.set(
                     uri,
-                    report.messages.map((message) => {
-                        const diagnostic = new vscode.Diagnostic(
-                            new vscode.Range(
-                                message.line - 1,
-                                message.column - 1,
-                                (message.endLine ?? message.line) - 1,
-                                (message.endColumn ?? message.column + 1) - 1,
-                            ),
-                            message.message,
-                            message.severity === 2
-                                ? vscode.DiagnosticSeverity.Error
-                                : vscode.DiagnosticSeverity.Warning,
-                        );
-                        diagnostic.source = "Bun";
-                        if (message.ruleId) {
-                            diagnostic.code = message.ruleId;
-                        }
-                        return diagnostic;
-                    }),
+                    report.messages.map((message) => diagnosticFor(message)),
                 );
             }
         }
     }
     clearWorkspace(folder: vscode.WorkspaceFolder, versions: ReadonlyMap<string, number>) {
-        const open = new Map(
-            vscode.workspace.textDocuments.map((document) => [document.uri.toString(), document]),
-        );
+        const open = openDocuments();
         this.diagnostics.forEach((uri) => {
             const key = uri.toString();
             const document = open.get(key);
@@ -410,10 +430,35 @@ export class LintService implements vscode.CodeActionProvider {
             }
         }
     }
-    configurationVersion(folder: vscode.WorkspaceFolder): number {
+    configurationVersion(folder?: vscode.WorkspaceFolder): number {
+        if (!folder) {
+            return this.globalVersion;
+        }
         return this.rootVersions.get(folder.uri.toString()) ?? this.globalVersion;
     }
-    refresh(folder?: vscode.WorkspaceFolder) {
+    async configurationChanged(changed: vscode.Uri) {
+        // A single Bun config save can emit several events across workspace commands.
+        // Bun config stamps are also rechecked immediately before each workspace write.
+        const file = changed.fsPath;
+        if (changed.scheme === "file" && path.basename(file) === "bunfig.toml") {
+            // If stat fails, invalidate conservatively, just as for a deleted config.
+            const stamp = await fileStamp(file).catch(() => undefined);
+            if (this.disposed || (stamp && this.bunfigStamps.get(file) === stamp)) {
+                return;
+            }
+            this.bunfigStamps.delete(file);
+            if (stamp) {
+                if (this.bunfigStamps.size >= 64) {
+                    this.bunfigStamps.delete(this.bunfigStamps.keys().next().value!);
+                }
+                this.bunfigStamps.set(file, stamp);
+            }
+        }
+        this.refresh(vscode.workspace.getWorkspaceFolder(changed), changed);
+    }
+    refresh(folder?: vscode.WorkspaceFolder, changed?: vscode.Uri) {
+        this.linter.inspection.clear();
+        this.invalidated?.(folder, changed);
         const affected = (uri: vscode.Uri) =>
             !folder ||
             vscode.workspace.getWorkspaceFolder(uri)?.uri.toString() === folder.uri.toString();
@@ -453,6 +498,8 @@ export class LintService implements vscode.CodeActionProvider {
         }
     }
     dispose() {
+        this.disposed = true;
+        this.bunfigStamps.clear();
         this.scheduler.dispose();
         this.diagnostics.dispose();
         this.snapshots.clear();

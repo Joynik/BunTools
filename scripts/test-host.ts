@@ -17,7 +17,7 @@ try {
         naming: "host-test.cjs",
     });
     if (!build.success) {
-        throw new Error(build.logs.join("\n"));
+        throw new Error(build.logs.map((log) => log.message).join("\n"));
     }
     await runTests({
         extensionDevelopmentPath: root,
